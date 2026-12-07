@@ -9,6 +9,7 @@ mod p2p;
 mod protocol;
 mod state;
 mod transfer;
+mod web;
 
 use tauri::Manager;
 
@@ -62,6 +63,11 @@ pub fn run() {
             let handle = app.handle().clone();
             discovery::start(handle.clone());
             transfer::restart_server(&handle);
+            if handle.state::<state::AppState>().settings().web_share {
+                if let Err(e) = web::start(&handle) {
+                    log::warn!("{e}");
+                }
+            }
             tauri::async_runtime::spawn(p2p::start(handle));
             Ok(())
         })
@@ -83,6 +89,12 @@ pub fn run() {
             commands::set_language,
             commands::hotspot_start,
             commands::hotspot_stop,
+            commands::web_status,
+            commands::web_start,
+            commands::web_stop,
+            commands::web_share,
+            commands::web_unshare,
+            commands::web_reset_link,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Giga-Share")

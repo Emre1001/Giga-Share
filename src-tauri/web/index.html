@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a0a0c" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Giga-Share">
+<meta name="referrer" content="no-referrer">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<title>Giga-Share</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --paper:#f5f5f2;--paper-2:#ebebe6;--card:#fff;--ink:#0c0c0e;--ink-2:#4a4a50;--ink-3:#86868c;
+  --line:rgba(12,12,14,.10);--line-2:rgba(12,12,14,.18);--blue:#0a5cff;--blue-ink:#0047d6;--blue-soft:#e3ecff;
+  --ok:#14a05a;--warn:#e5484d;--shadow:0 1px 2px rgba(0,0,0,.04),0 20px 40px -24px rgba(12,20,50,.25);
+  --sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
+  --mono:ui-monospace,'SF Mono',Menlo,'Cascadia Mono',monospace;--ease:cubic-bezier(.2,.7,.1,1);
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){:root{
+  --paper:#0a0a0c;--paper-2:#1c1c20;--card:#141417;--ink:#f3f3ef;--ink-2:#a9a9af;--ink-3:#77777e;
+  --line:rgba(255,255,255,.09);--line-2:rgba(255,255,255,.17);--blue:#2f6fff;--blue-ink:#82a8ff;--blue-soft:rgba(47,111,255,.18);
+  --shadow:0 0 0 1px rgba(255,255,255,.04),0 20px 40px -24px rgba(0,0,0,.6);color-scheme:dark}}
+html{-webkit-text-size-adjust:100%}
+body{font:15px/1.45 var(--sans);background:var(--paper);color:var(--ink);min-height:100vh;-webkit-font-smoothing:antialiased;
+  padding:calc(14px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left))}
+.wrap{max-width:560px;margin:0 auto;display:grid;gap:14px;animation:in .5s var(--ease)}
+@keyframes in{from{opacity:0;transform:translateY(8px)}}
+header{display:flex;align-items:center;gap:10px;padding:4px 2px 6px}
+header img{width:30px;height:30px;border-radius:8px}
+.brand{font-weight:650;letter-spacing:-.03em;font-size:17px}.brand i{color:var(--blue);font-style:normal}
+.peer{margin-left:auto;display:flex;align-items:center;gap:7px;font:12px var(--mono);color:var(--ink-2);min-width:0}
+.peer span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:none;box-shadow:0 0 0 0 rgba(20,160,90,.5);animation:pulse 2s infinite}
+.dot.off{background:var(--warn);animation:none}
+@keyframes pulse{70%{box-shadow:0 0 0 7px rgba(20,160,90,0)}100%{box-shadow:0 0 0 0 rgba(20,160,90,0)}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:18px;box-shadow:var(--shadow)}
+.eyebrow{font:11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3)}
+h1{font-size:26px;letter-spacing:-.045em;line-height:1.1;margin:6px 0 4px;font-weight:650}
+h2{font-size:17px;letter-spacing:-.03em;font-weight:620}
+.sub{color:var(--ink-2);font-size:14px}
+.pick{margin-top:14px;display:grid;place-items:center;gap:10px;text-align:center;border:1.5px dashed var(--line-2);border-radius:16px;padding:26px 14px;
+  cursor:pointer;transition:border-color .2s,background .2s}
+.pick:hover,.pick.over{border-color:var(--blue);background:var(--blue-soft)}
+.pick svg{width:34px;height:34px;color:var(--blue)}
+.btn{-webkit-appearance:none;appearance:none;border:0;font:inherit;font-weight:560;cursor:pointer;border-radius:999px;padding:11px 18px;display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  transition:transform .15s var(--ease),background .2s,opacity .2s;touch-action:manipulation;color:inherit;background:none;text-decoration:none}
+.btn:active{transform:scale(.97)}
+.btn[disabled]{opacity:.45;pointer-events:none}
+.btn-primary{background:var(--blue);color:#fff}
+.btn-line{border:1px solid var(--line-2)}
+.btn-sm{padding:7px 12px;font-size:13px}
+.btn svg{width:16px;height:16px}
+.row{display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--line)}
+.row:first-child{border-top:0}
+.ic{width:38px;height:38px;border-radius:11px;background:var(--paper-2);display:grid;place-items:center;flex:none;color:var(--ink-2)}
+.ic svg{width:18px;height:18px}
+.meta{min-width:0;flex:1}
+.meta b{display:block;font-weight:560;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta small{font:12px var(--mono);color:var(--ink-3)}
+.acts{display:flex;gap:6px;flex:none}
+.bar{height:8px;border-radius:9px;background:var(--paper-2);overflow:hidden;margin:14px 0 8px}
+.bar i{display:block;height:100%;width:0;background:var(--blue);border-radius:9px;transition:width .25s linear}
+.state{margin-top:14px;display:none}
+.state.on{display:block;animation:in .35s var(--ease)}
+.line{display:flex;justify-content:space-between;gap:10px;font:12px var(--mono);color:var(--ink-3)}
+.msg{display:flex;gap:10px;align-items:center;font-weight:560}
+.msg svg{width:22px;height:22px;flex:none}
+.ok{color:var(--ok)}.err{color:var(--warn)}
+.spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px}
+.empty{color:var(--ink-3);font-size:14px;padding:14px 0 4px;text-align:center}
+textarea{width:100%;font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line-2);border-radius:12px;padding:10px 12px;resize:vertical;min-height:80px;margin:12px 0 10px}
+textarea:focus{outline:2px solid var(--blue);outline-offset:-1px;border-color:transparent}
+details summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;font-weight:600}
+details summary::-webkit-details-marker{display:none}
+details summary svg{width:16px;height:16px;transition:transform .2s}
+details[open] summary svg{transform:rotate(90deg)}
+.tip{font-size:13px;color:var(--ink-3);text-align:center;padding:4px 10px}
+.gone{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="icon.png" alt="">
+    <span class="brand">Giga-Share<i>.</i></span>
+    <span class="peer"><span class="dot" id="dot"></span><span id="peer">…</span></span>
+  </header>
+
+  <section class="card">
+    <p class="eyebrow" data-t="sendEyebrow"></p>
+    <h1 id="sendTitle"></h1>
+    <p class="sub" data-t="sendSub"></p>
+    <label class="pick" id="pick">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M20 16v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3"/></svg>
+      <span class="btn btn-primary" data-t="choose"></span>
+      <small class="sub" data-t="chooseHint"></small>
+      <input type="file" id="file" multiple hidden>
+    </label>
+    <div class="state" id="stWait">
+      <p class="msg"><svg class="spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.2-8.6"/></svg><span id="waitText"></span></p>
+      <p class="sub" style="margin-top:6px" id="waitWhat"></p>
+      <button class="btn btn-line btn-sm" style="margin-top:12px" id="cancelWait" data-t="cancel"></button>
+    </div>
+    <div class="state" id="stUp">
+      <div class="line"><span id="upName"></span><span id="upPct">0 %</span></div>
+      <div class="bar"><i id="upBar"></i></div>
+      <div class="line"><span id="upBytes"></span><span id="upSpeed"></span></div>
+      <button class="btn btn-line btn-sm" style="margin-top:12px" id="cancelUp" data-t="cancel"></button>
+    </div>
+    <div class="state" id="stDone">
+      <p class="msg" id="doneMsg"></p>
+      <button class="btn btn-line btn-sm" style="margin-top:12px" id="again" data-t="sendMore"></button>
+    </div>
+  </section>
+
+  <section class="card">
+    <details id="textBox">
+      <summary><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span data-t="sendText"></span></summary>
+      <textarea id="text" data-tp="textPh"></textarea>
+      <button class="btn btn-primary btn-sm" id="sendText" data-t="sendTextBtn" disabled></button>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <h2 id="recvTitle"></h2>
+      <button class="btn btn-line btn-sm gone" id="all" data-t="downloadAll"></button>
+    </div>
+    <div id="files"><p class="empty" data-t="nothing"></p></div>
+  </section>
+
+  <p class="tip" id="tip"></p>
+</div>
+
+<script>
+"use strict";
+const I18N = {
+  en: {
+    sendEyebrow: "Send", sendTitle: "To {n}", sendSub: "Photos, videos and files go straight to this device on your Wi-Fi. Nothing is uploaded to the internet.",
+    choose: "Choose photos & files", chooseHint: "or drop them here", cancel: "Cancel",
+    waiting: "Waiting for {n} to accept…", what: "{c} · {s}", files: "{c} files",
+    sent: "Sent to {n}", rejected: "{n} declined", failed: "Failed: {e}", cancelled: "Cancelled", sendMore: "Send more",
+    sendText: "Send text", textPh: "Type or paste text…", sendTextBtn: "Send text",
+    recvTitle: "From {n}", nothing: "Nothing shared yet. On {n}, choose “iPhone & browser” as the target to put files here.",
+    downloadAll: "Download all", download: "Download", open: "Open",
+    offline: "Not connected", tipIos: "Tip: Share → “Add to Home Screen” to open Giga-Share like an app.", textName: "Text",
+  },
+  de: {
+    sendEyebrow: "Senden", sendTitle: "An {n}", sendSub: "Fotos, Videos und Dateien gehen direkt über dein WLAN an dieses Gerät. Nichts wird ins Internet hochgeladen.",
+    choose: "Fotos & Dateien wählen", chooseHint: "oder hier ablegen", cancel: "Abbrechen",
+    waiting: "Warte, bis {n} annimmt…", what: "{c} · {s}", files: "{c} Dateien",
+    sent: "An {n} gesendet", rejected: "{n} hat abgelehnt", failed: "Fehlgeschlagen: {e}", cancelled: "Abgebrochen", sendMore: "Mehr senden",
+    sendText: "Text senden", textPh: "Text eingeben oder einfügen…", sendTextBtn: "Text senden",
+    recvTitle: "Von {n}", nothing: "Noch nichts geteilt. Wähle auf {n} „iPhone & Browser“ als Ziel, dann erscheinen die Dateien hier.",
+    downloadAll: "Alle laden", download: "Laden", open: "Öffnen",
+    offline: "Nicht verbunden", tipIos: "Tipp: Teilen → „Zum Home-Bildschirm“, dann öffnet sich Giga-Share wie eine App.", textName: "Text",
+  },
+  tr: {
+    sendEyebrow: "Gönder", sendTitle: "{n} cihazına", sendSub: "Fotoğraflar, videolar ve dosyalar Wi-Fi üzerinden doğrudan bu cihaza gider. İnternete hiçbir şey yüklenmez.",
+    choose: "Fotoğraf ve dosya seç", chooseHint: "veya buraya bırak", cancel: "İptal",
+    waiting: "{n} kabul etmesi bekleniyor…", what: "{c} · {s}", files: "{c} dosya",
+    sent: "{n} cihazına gönderildi", rejected: "{n} reddetti", failed: "Başarısız: {e}", cancelled: "İptal edildi", sendMore: "Daha fazla gönder",
+    sendText: "Metin gönder", textPh: "Metin yaz veya yapıştır…", sendTextBtn: "Metin gönder",
+    recvTitle: "{n} cihazından", nothing: "Henüz paylaşılan bir şey yok. {n} üzerinde hedef olarak “iPhone ve tarayıcı”yı seç.",
+    downloadAll: "Tümünü indir", download: "İndir", open: "Aç",
+    offline: "Bağlı değil", tipIos: "İpucu: Paylaş → “Ana Ekrana Ekle” ile Giga-Share'i uygulama gibi aç.", textName: "Metin",
+  },
+};
+const lang = (navigator.languages || [navigator.language || "en"]).map(l => l.slice(0, 2).toLowerCase()).find(l => I18N[l]) || "en";
+document.documentElement.lang = lang;
+const t = (k, a = {}) => (I18N[lang][k] || I18N.en[k] || k).replace(/\{(\w+)\}/g, (_, x) => a[x] ?? "");
+const $ = id => document.getElementById(id);
+const ua = navigator.userAgent;
+const device = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? "iPad"
+  : /Macintosh/.test(ua) ? "Mac" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows PC" : /Linux/.test(ua) ? "Linux PC" : "Browser";
+const isIos = device === "iPhone" || device === "iPad";
+const H = { "X-Giga-Device": device };
+let peer = "…";
+
+const fmt = n => {
+  if (n < 1024) return n + " B";
+  const u = ["KB", "MB", "GB", "TB"]; let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return n.toFixed(n >= 100 ? 0 : 1) + " " + u[i];
+};
+const esc = s => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const icon = {
+  file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
+  img: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></svg>',
+  vid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-3v10l-6-3"/></svg>',
+  ok: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/></svg>',
+  err: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><path d="M12 7v6M12 17h.01"/></svg>',
+  dl: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v12M7 11l5 5 5-5M5 20h14"/></svg>',
+};
+const kind = n => /\.(jpe?g|png|gif|webp|heic|heif)$/i.test(n) ? "img" : /\.(mp4|m4v|mov|webm)$/i.test(n) ? "vid" : /\.(pdf|txt)$/i.test(n) ? "doc" : "file";
+
+function texts() {
+  document.querySelectorAll("[data-t]").forEach(el => { el.textContent = t(el.dataset.t, { n: peer }); });
+  document.querySelectorAll("[data-tp]").forEach(el => { el.placeholder = t(el.dataset.tp); });
+  $("sendTitle").textContent = t("sendTitle", { n: peer });
+  $("recvTitle").textContent = t("recvTitle", { n: peer });
+  $("peer").textContent = peer;
+}
+texts();
+if (isIos && !navigator.standalone) $("tip").textContent = t("tipIos");
+
+// ── Shared files (polled) ──
+let shown = "";
+async function poll() {
+  try {
+    const r = await fetch("api/info", { headers: H, cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const info = await r.json();
+    $("dot").classList.remove("off");
+    if (info.name !== peer) { peer = info.name; document.title = "Giga-Share · " + peer; texts(); shown = ""; }
+    const key = JSON.stringify(info.files);
+    if (key !== shown) { shown = key; renderFiles(info.files); }
+  } catch {
+    $("dot").classList.add("off");
+    $("peer").textContent = t("offline");
+  }
+}
+function renderFiles(files) {
+  $("all").classList.toggle("gone", files.length < 2);
+  if (!files.length) { $("files").innerHTML = `<p class="empty">${esc(t("nothing", { n: peer }))}</p>`; return; }
+  $("files").innerHTML = files.map(f => {
+    const k = kind(f.name);
+    const url = "dl/" + encodeURIComponent(f.id);
+    const name = f.name.split("/").pop();
+    return `<div class="row"><span class="ic">${icon[k === "doc" ? "file" : k] || icon.file}</span>
+      <span class="meta"><b title="${esc(f.name)}">${esc(name)}</b><small>${fmt(f.size)}${f.name.includes("/") ? " · " + esc(f.name.slice(0, f.name.lastIndexOf("/"))) : ""}</small></span>
+      <span class="acts">${k !== "file" ? `<a class="btn btn-line btn-sm" href="${url}?inline=1" target="_blank" rel="noopener">${esc(t("open"))}</a>` : ""}
+      <a class="btn btn-primary btn-sm" href="${url}" download="${esc(name)}">${icon.dl}${esc(t("download"))}</a></span></div>`;
+  }).join("");
+}
+$("all").onclick = () => {
+  const links = [...document.querySelectorAll("#files a[download]")];
+  links.forEach((a, i) => setTimeout(() => a.click(), i * 700));
+};
+poll();
+setInterval(() => { if (!document.hidden) poll(); }, 2500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+
+// ── Sending ──
+let current = null; // { id, xhr, cancelled }
+function show(st) { ["stWait", "stUp", "stDone"].forEach(s => $(s).classList.toggle("on", s === st)); $("pick").classList.toggle("gone", !!st); }
+function done(ok, text) {
+  $("doneMsg").className = "msg " + (ok ? "ok" : "err");
+  $("doneMsg").innerHTML = (ok ? icon.ok : icon.err) + "<span>" + esc(text) + "</span>";
+  show("stDone");
+  current = null;
+}
+function putFile(id, i, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    current.xhr = xhr;
+    xhr.open("PUT", `api/upload/${encodeURIComponent(id)}/${i}`);
+    xhr.setRequestHeader("X-Giga-Device", device);
+    xhr.upload.onprogress = e => onProgress(e.loaded);
+    xhr.onload = () => {
+      if (xhr.status === 200) resolve();
+      else { let m = xhr.statusText; try { m = JSON.parse(xhr.responseText).error || m; } catch {} reject(new Error(m)); }
+    };
+    xhr.onerror = () => reject(new Error("network"));
+    xhr.onabort = () => reject(new Error("abort"));
+    xhr.send(file);
+  });
+}
+async function send(files) {
+  if (!files.length || current) return;
+  current = { id: null, xhr: null, cancelled: false };
+  const total = files.reduce((a, f) => a + f.size, 0);
+  $("waitText").textContent = t("waiting", { n: peer });
+  $("waitWhat").textContent = t("what", { c: files.length === 1 ? files[0].name : t("files", { c: files.length }), s: fmt(total) });
+  show("stWait");
+  try {
+    const ctrl = new AbortController();
+    current.abort = () => ctrl.abort();
+    const r = await fetch("api/offer", {
+      method: "POST", headers: { ...H, "Content-Type": "application/json" }, signal: ctrl.signal,
+      body: JSON.stringify({ files: files.map(f => ({ name: f.name || "file", size: f.size })) }),
+    });
+    const ans = await r.json();
+    if (!r.ok) throw new Error(ans.error || r.status);
+    current.id = ans.id;
+    if (!ans.accepted) return done(false, t("rejected", { n: peer }));
+    show("stUp");
+    let base = 0, t0 = performance.now();
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      $("upName").textContent = files.length > 1 ? `${i + 1}/${files.length} · ${f.name}` : f.name;
+      await putFile(ans.id, i, f, loaded => {
+        const sent = base + loaded, pct = total ? Math.floor(sent * 100 / total) : 100;
+        $("upBar").style.width = pct + "%";
+        $("upPct").textContent = pct + " %";
+        $("upBytes").textContent = `${fmt(sent)} / ${fmt(total)}`;
+        const s = (performance.now() - t0) / 1000;
+        if (s > 0.5) $("upSpeed").textContent = fmt(sent / s) + "/s";
+      });
+      base += f.size;
+    }
+    done(true, t("sent", { n: peer }));
+  } catch (e) {
+    if (current?.cancelled) done(false, t("cancelled"));
+    else done(false, t("failed", { e: e.message === "network" ? t("offline") : e.message }));
+  }
+}
+function cancel() {
+  if (!current) return;
+  current.cancelled = true;
+  if (current.id) fetch(`api/cancel/${encodeURIComponent(current.id)}`, { method: "POST", headers: H }).catch(() => {});
+  current.abort?.();
+  current.xhr?.abort();
+}
+$("cancelWait").onclick = cancel;
+$("cancelUp").onclick = cancel;
+$("again").onclick = () => { show(null); $("upBar").style.width = "0"; };
+$("file").onchange = e => { const f = [...e.target.files]; e.target.value = ""; send(f); };
+const pick = $("pick");
+pick.addEventListener("dragover", e => { e.preventDefault(); pick.classList.add("over"); });
+pick.addEventListener("dragleave", () => pick.classList.remove("over"));
+pick.addEventListener("drop", e => { e.preventDefault(); pick.classList.remove("over"); send([...e.dataTransfer.files]); });
+
+$("text").oninput = () => { $("sendText").disabled = !$("text").value.trim(); };
+$("sendText").onclick = () => {
+  const v = $("text").value;
+  if (!v.trim()) return;
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  const name = `${t("textName")} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}.${p(d.getSeconds())}.txt`;
+  send([new File([v], name, { type: "text/plain" })]);
+  $("text").value = ""; $("sendText").disabled = true; $("textBox").open = false;
+  window.scrollTo({ top: 0, behavior: "smooth" });
+};
+</script>
+</body>
+</html>

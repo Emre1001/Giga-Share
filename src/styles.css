@@ -473,3 +473,19 @@ button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
   .seg button,.btn-sm{height:44px}
   .nav .theme{display:none}
 }
+
+/* iPhone & browser share */
+.chips{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+.chip{font:11.5px var(--mono);padding:4px 9px;border-radius:99px;border:1px solid var(--line);background:none;color:var(--ink-2);cursor:pointer;transition:border-color .2s,color .2s,background .2s}
+.chip.on{border-color:var(--blue);color:var(--blue-ink);background:var(--blue-soft)}
+.web-clients{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-3)}
+.web-clients.live{color:var(--ok);font-weight:560}
+.web-clients .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 22%,transparent)}
+.web-files{width:100%;border-top:1px solid var(--line);padding-top:12px}
+.web-files .files{margin-top:6px;max-height:180px;overflow:auto}
+.web-files .files li{align-items:center}
+.web-files .files li > svg{flex:none;color:var(--ink-3)}
+.icon-btn.sm{width:26px;height:26px;margin:-4px -6px -4px 0}
+.icon-btn.sm svg{width:14px;height:14px}
+.web-note{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;max-width:420px;text-align:left}
+.web-note svg{flex:none;margin-top:2px}

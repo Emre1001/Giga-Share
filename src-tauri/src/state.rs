@@ -26,6 +26,8 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// "Send with Giga-Share" entry in the file manager / Explorer context menu.
     pub context_menu: bool,
+    /// iPhone & browser share (web.rs) runs, also after a restart.
+    pub web_share: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             speed_limit_online_mbps: 0.0,
             minimize_to_tray: true,
             context_menu: true,
+            web_share: false,
         }
     }
 }
@@ -81,6 +84,8 @@ pub struct AppState {
     pub frontend_ready: AtomicBool,
     /// UI language (en/de/tr) for notifications.
     pub lang: Mutex<String>,
+    /// iPhone & browser share server, when running.
+    pub web: Mutex<Option<crate::web::WebShare>>,
 }
 
 impl AppState {
@@ -109,6 +114,7 @@ impl AppState {
             cli_files: Mutex::new(Vec::new()),
             frontend_ready: AtomicBool::new(false),
             lang: Mutex::new("en".into()),
+            web: Mutex::new(None),
         }
     }
 

@@ -161,6 +161,37 @@ pub async fn hotspot_stop() -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn web_status(app: AppHandle) -> crate::web::WebStatus {
+    crate::web::status(&app)
+}
+
+#[tauri::command]
+pub fn web_start(app: AppHandle) -> Result<crate::web::WebStatus, String> {
+    crate::web::start(&app)
+}
+
+#[tauri::command]
+pub fn web_stop(app: AppHandle) {
+    crate::web::stop(&app)
+}
+
+#[tauri::command]
+pub async fn web_share(app: AppHandle, paths: Vec<String>) -> Result<crate::web::WebStatus, String> {
+    let paths = resolve_paths(&app, paths)?;
+    crate::web::share(&app, &paths)
+}
+
+#[tauri::command]
+pub fn web_unshare(app: AppHandle, id: Option<String>) -> crate::web::WebStatus {
+    crate::web::unshare(&app, id)
+}
+
+#[tauri::command]
+pub fn web_reset_link(app: AppHandle) -> crate::web::WebStatus {
+    crate::web::reset_link(&app)
+}
+
+#[tauri::command]
 pub fn remove_friend(state: State<AppState>, id: String) -> Result<(), String> {
     let mut list = state.friends.lock().unwrap();
     list.retain(|f| f.id != id);
@@ -222,9 +253,13 @@ fn resolve_paths(app: &AppHandle, paths: Vec<String>) -> Result<Vec<String>, Str
             let mut opts = OpenOptions::new();
             opts.read(true);
             let mut src = app.fs().open(fp, opts).map_err(|e| e.to_string())?;
-            // shortcut: name guessed from the URI's last segment, upgrade to a DISPLAY_NAME query if names look wrong.
+            // The provider's display name ("IMG_2041.jpg"); the URI's last segment is often just an id.
             let decoded = p.replace("%2F", "/").replace("%3A", ":").replace("%20", " ");
-            let name = decoded.rsplit(['/', ':']).next().filter(|n| !n.is_empty()).unwrap_or("file");
+            let guess = decoded.rsplit(['/', ':']).next().filter(|n| !n.is_empty()).unwrap_or("file").to_string();
+            let name = crate::android::display_name(&p).unwrap_or(guess);
+            let name = crate::protocol::sanitize_name(&name)
+                .and_then(|n| n.file_name().map(|f| f.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "file".into());
             let dest = dir.join(uuid::Uuid::new_v4().simple().to_string()).join(name);
             std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
             let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;

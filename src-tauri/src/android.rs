@@ -77,6 +77,59 @@ pub fn clear(id: &str) {
     post(json!({ "kind": "clear", "id": id }));
 }
 
+/// The real file name of a `content://` URI (OpenableColumns.DISPLAY_NAME), e.g. "IMG_2041.jpg"
+/// where the URI itself only says ".../media/1000018234".
+pub fn display_name(uri: &str) -> Option<String> {
+    let res = (|| -> jni::errors::Result<Option<String>> {
+        let ctx = ndk_context::android_context();
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+        let mut env = vm.attach_current_thread()?;
+        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let resolver = env.call_method(&context, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
+        let juri = env.new_string(uri)?;
+        let parsed = env
+            .call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&juri)])?
+            .l()?;
+        let col = env.new_string("_display_name")?;
+        let cols = env.new_object_array(1, "java/lang/String", &col)?;
+        let null = JObject::null();
+        let cursor = env
+            .call_method(
+                &resolver,
+                "query",
+                "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                &[JValue::Object(&parsed), JValue::Object(&cols), JValue::Object(&null), JValue::Object(&null), JValue::Object(&null)],
+            )?
+            .l()?;
+        if cursor.is_null() {
+            return Ok(None);
+        }
+        let mut name = None;
+        if env.call_method(&cursor, "moveToFirst", "()Z", &[])?.z()? {
+            let v = env.call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[JValue::Int(0)])?.l()?;
+            if !v.is_null() {
+                name = Some(jstr(&mut env, &JString::from(v)));
+            }
+        }
+        let _ = env.call_method(&cursor, "close", "()V", &[]);
+        Ok(name)
+    })();
+    match res {
+        Ok(n) => n.filter(|n| !n.trim().is_empty()),
+        Err(e) => {
+            if let Ok(vm) = unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) } {
+                if let Ok(env) = vm.attach_current_thread() {
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                }
+            }
+            log::warn!("display name for {uri}: {e}");
+            None
+        }
+    }
+}
+
 fn jstr(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(Into::into).unwrap_or_default()
 }

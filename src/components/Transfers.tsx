@@ -1,5 +1,5 @@
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowDownLeft, ArrowUpRight, Check, FolderOpen, X, AlertCircle, Globe, Wifi } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Check, FolderOpen, X, AlertCircle, Globe, Wifi, Smartphone } from "lucide-react";
 import { api, formatBytes, formatEta, formatSpeed, type Transfer } from "../lib/api";
 import { useT } from "../lib/i18n";
 
@@ -32,7 +32,7 @@ export function TransferCard({ t }: { t: Transfer }) {
       <div className="eyebrow" style={{ display: "flex", gap: 8, marginBottom: 2 }}>
         <span>{tr(t.direction === "send" ? "sendingTo" : "receivingFrom")} <b>{t.peer}</b></span>
         <span style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 }}>
-          {t.via === "online" ? <Globe size={11} /> : <Wifi size={11} />}{t.via === "online" ? "P2P" : "LAN"}
+          {t.via === "online" ? <Globe size={11} /> : t.via === "web" ? <Smartphone size={11} /> : <Wifi size={11} />}{t.via === "online" ? "P2P" : t.via === "web" ? tr("browser") : "LAN"}
         </span>
       </div>
       <div className="xfer-name">

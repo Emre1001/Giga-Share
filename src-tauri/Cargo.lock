@@ -1757,12 +1757,17 @@ dependencies = [
 
 [[package]]
 name = "giga-share"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "dirs 6.0.0",
+ "futures-util",
  "hex",
  "hostname",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "iroh",
  "jni 0.21.1",

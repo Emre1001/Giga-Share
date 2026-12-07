@@ -16,16 +16,37 @@ window.__nativeBack = () => {
   return !!top;
 };
 
-/** Everything behind the newest overlay is inert: not focusable, not tappable, hidden from screen readers. */
+const inerted = new Set<HTMLElement>();
+
+/** Everything behind the newest overlay is inert: not focusable, not tappable, hidden from screen readers.
+ *  An overlay may sit deep inside `.app` (e.g. a dialog rendered by a page): its ancestors stay live and only
+ *  their other children go inert, so the overlay itself can never end up inside an inert subtree. */
 function syncInert() {
+  for (const el of inerted) el.inert = false;
+  inerted.clear();
   const app = document.querySelector(".app");
-  if (!app) return;
-  const keep = new Set(stack[stack.length - 1]?.els.map(r => r.current).filter(Boolean));
-  for (const c of Array.from(app.children) as HTMLElement[])
-    c.inert = stack.length > 0 && !keep.has(c) && !c.classList.contains("toasts");
+  const top = stack[stack.length - 1];
+  if (!app || !top) return;
+  const els = top.els.map(r => r.current).filter((e): e is HTMLElement => !!e);
+  if (!els.length) return; // not mounted yet; the rAF in useBackClose syncs again
+  const keep = els.filter(e => app.contains(e));
+  const walk = (parent: Element) => {
+    for (const c of Array.from(parent.children) as HTMLElement[]) {
+      if (keep.includes(c) || c.classList.contains("toasts")) continue;
+      if (keep.some(k => c.contains(k))) walk(c);
+      else { c.inert = true; inerted.add(c); }
+    }
+  };
+  walk(app);
+  // Older overlays portaled out of `.app` (dialogs in <body>) go inert too.
+  for (const e of stack.slice(0, -1))
+    for (const r of e.els) {
+      const el = r.current;
+      if (el && !app.contains(el) && !els.includes(el)) { el.inert = true; inerted.add(el); }
+    }
 }
 
-/** Registers an open overlay. `els` are its top-level elements inside `.app` (backdrop, panel). */
+/** Registers an open overlay. `els` are its top-level elements (backdrop, panel), inside `.app` or portaled out of it. */
 export function useBackClose(open: boolean, onClose: (() => void) | undefined, ...els: RefObject<HTMLElement | null>[]) {
   const cb = useRef(onClose);
   cb.current = onClose;
@@ -36,7 +57,10 @@ export function useBackClose(open: boolean, onClose: (() => void) | undefined, .
     const entry: Entry = { close: () => cb.current?.(), closable: () => !!cb.current, els: elsRef.current };
     stack.push(entry);
     syncInert();
+    // AnimatePresence may attach the element a frame later; sync again once it is in the DOM.
+    const raf = requestAnimationFrame(syncInert);
     return () => {
+      cancelAnimationFrame(raf);
       const i = stack.indexOf(entry);
       if (i >= 0) stack.splice(i, 1);
       syncInert();

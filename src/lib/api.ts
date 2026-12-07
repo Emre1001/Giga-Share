@@ -11,6 +11,7 @@ export interface Settings {
   speed_limit_online_mbps: number;
   minimize_to_tray: boolean;
   context_menu: boolean;
+  web_share: boolean;
 }
 
 export interface Peer {
@@ -51,7 +52,7 @@ export interface Bootstrap {
 
 export type UpdateKind = "nsis" | "appimage" | "android" | "manual";
 
-export type Via = "lan" | "online";
+export type Via = "lan" | "online" | "web";
 export type Status = "waiting" | "active" | "done" | "failed" | "cancelled" | "rejected";
 
 export interface Transfer {
@@ -88,6 +89,14 @@ export interface FriendRequest {
   name: string;
 }
 
+/** iPhone & browser share (backend `web.rs`). */
+export interface WebStatus {
+  running: boolean;
+  urls: string[];
+  files: { id: string; name: string; size: number }[];
+  clients: string[];
+}
+
 export interface HotspotInfo {
   ssid: string;
   password: string;
@@ -112,6 +121,12 @@ export const api = {
   setLanguage: (lang: string) => invoke("set_language", { lang }),
   hotspotStart: () => invoke<HotspotInfo>("hotspot_start"),
   hotspotStop: () => invoke("hotspot_stop"),
+  webStatus: () => invoke<WebStatus>("web_status"),
+  webStart: () => invoke<WebStatus>("web_start"),
+  webStop: () => invoke("web_stop"),
+  webShare: (paths: string[]) => invoke<WebStatus>("web_share", { paths }),
+  webUnshare: (id: string | null) => invoke<WebStatus>("web_unshare", { id }),
+  webResetLink: () => invoke<WebStatus>("web_reset_link"),
 };
 
 export function formatBytes(n: number): string {

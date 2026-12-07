@@ -5,11 +5,11 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Wifi, Globe, Type, Settings as SettingsIcon, Sun, Moon, Monitor, X, FileText, Send,
-  AlertCircle, CheckCircle2, Info, UserPlus, Zap, Check,
+  AlertCircle, CheckCircle2, Info, UserPlus, Zap, Check, Smartphone, Trash2, QrCode,
 } from "lucide-react";
 import {
   api, baseName, formatBytes, stagger, ease,
-  type FriendRequest, type HotspotInfo, type Bootstrap, type Friend, type IncomingRequest, type P2pStatus, type Peer, type Settings, type Transfer,
+  type FriendRequest, type HotspotInfo, type WebStatus, type Bootstrap, type Friend, type IncomingRequest, type P2pStatus, type Peer, type Settings, type Transfer,
 } from "./lib/api";
 import { Radar } from "./components/Radar";
 import { applyTheme, switchTheme, type Theme } from "./lib/theme";
@@ -21,6 +21,7 @@ import { SettingsSheet } from "./components/SettingsSheet";
 import { Modal } from "./components/Modal";
 import { Avatar } from "./components/Avatar";
 import { HotspotDialog } from "./components/HotspotDialog";
+import { WebShareDialog } from "./components/WebShareDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { useUpdater } from "./lib/update";
 
@@ -69,6 +70,9 @@ export default function App() {
   const [friendReqs, setFriendReqs] = useState<FriendRequest[]>([]);
   const [showHotspot, setShowHotspot] = useState(false);
   const [hotspot, setHotspot] = useState<HotspotInfo | null>(null);
+  const [web, setWeb] = useState<WebStatus>({ running: false, urls: [], files: [], clients: [] });
+  const [showWeb, setShowWeb] = useState(false);
+  const [removing, setRemoving] = useState<Friend | null>(null);
 
   // Event handlers registered once need the latest values.
   const live = useRef({ peers, requests, friends });
@@ -124,6 +128,7 @@ export default function App() {
         else toast(tRef.current("friendDeclined", { name: f?.display_name ?? "?" }), "info");
       }),
       listen<string[]>("cli_send_files", e => setPending(e.payload)),
+      listen<WebStatus>("web_status", e => setWeb(e.payload)),
       listen<IncomingRequest>("transfer_request", e => setRequests(r => [...r, e.payload])),
       listen<StartedTransfer>("transfer_started", ({ payload }) => putStarted(payload)),
       listen<{ id: string; bytes: number; total: number; speed: number }>("transfer_progress", ({ payload: p }) =>
@@ -184,6 +189,7 @@ export default function App() {
         setRequests(r => [...r, ...b.requests.filter(x => !r.some(y => y.id === x.id))]);
         b.active.forEach(p => xf.current.has(p.id) || putStarted(p));
         if (b.lan_error) toast(b.lan_error);
+        api.webStatus().then(w => alive && setWeb(w)).catch(() => {});
       }),
     );
     return () => {
@@ -208,6 +214,9 @@ export default function App() {
         const peer = live.current.peers.find(p => p.id === id);
         if (!peer) throw tRef.current("deviceOffline");
         await api.sendLan(peer, paths);
+      } else if (kind === "web") {
+        setWeb(await api.webShare(paths));
+        toast(tRef.current("webReady", { name: paths.length === 1 ? baseName(paths[0]) : tRef.current("itemsN", { n: paths.length }) }), "success");
       } else {
         await api.sendOnline(id, paths);
       }
@@ -339,10 +348,7 @@ export default function App() {
               dropTarget={dropTarget}
               onPick={f => pickAndSend(`friend:${f.id}`)}
               onAdd={addFriend}
-              onRemove={f => {
-                if (!confirm(t("confirmRemove", { name: f.display_name }))) return;
-                api.removeFriend(f.id).then(() => setFriends(l => l.filter(x => x.id !== f.id))).catch(e => toast(String(e)));
-              }}
+              onRemove={setRemoving}
               onRename={(f, name) => {
                 if (!name.trim() || name === f.display_name) return;
                 api.renameFriend(f.id, name)
@@ -357,20 +363,40 @@ export default function App() {
               <div className="card" style={{ flex: "none" }}>
                 <div className="card-head">
                   <h2>{t("devices")}</h2>
-                  <span className="right">
+                  <span className="right" style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    <button className={`btn btn-line btn-sm ${web.running ? "live-btn" : ""}`} onClick={() => setShowWeb(true)}>
+                      <Smartphone />{t(web.running ? "webShareOn" : "webShare")}
+                    </button>
                     <button className={`btn btn-line btn-sm ${hotspot ? "live-btn" : ""}`} onClick={() => setShowHotspot(true)}>
                       <Zap />{t(hotspot ? "directLinkOn" : "directLink")}
                     </button>
                   </span>
                 </div>
-                {peers.length === 0 ? (
+                {peers.length === 0 && !web.running ? (
                   <div className="empty">
                     {t("noDevices")}<br />
-                    {t("noDevicesOr")} <button className="btn btn-ghost btn-sm" style={{ display: "inline-flex" }} onClick={() => setShowHotspot(true)}>{t("directLink")}</button> {t("noDevicesEnd")}
+                    {t("noDevicesOr")} <button className="btn btn-ghost btn-sm" style={{ display: "inline-flex" }} onClick={() => setShowHotspot(true)}>{t("directLink")}</button> {t("noDevicesEnd")}<br />
+                    {t("noDevicesApple")} <button className="btn btn-ghost btn-sm" style={{ display: "inline-flex" }} onClick={() => setShowWeb(true)}>{t("webShare")}</button>
                   </div>
                 ) : (
                   <div className="list">
                     <AnimatePresence initial={false}>
+                    {web.running && (
+                      <motion.div key="web" layout {...stagger(0)} className={`row ${dropTarget === "web:" ? "over" : ""}`} data-drop="web:">
+                        <span className="os"><Smartphone size={18} /></span>
+                        <span className="ellipsis">
+                          <b className="ellipsis">{web.clients.length ? web.clients.join(", ") : t("webShare")}</b>
+                          <small className={web.clients.length ? "st st-online" : ""}>
+                            {web.clients.length ? t("webConnected", { name: t("browser") }) : t("webRowSub")}
+                            {web.files.length > 0 && ` · ${t("itemsN", { n: web.files.length })}`}
+                          </small>
+                        </span>
+                        <span className="acts">
+                          <button className="icon-btn" title={t("webShare")} onClick={() => setShowWeb(true)}><QrCode /></button>
+                          <button className="btn btn-primary btn-sm" onClick={() => pickAndSend("web:")}><Send />{t("send")}</button>
+                        </span>
+                      </motion.div>
+                    )}
                     {peers.map((p, i) => (
                       <motion.div key={p.id} layout {...stagger(i)} className={`row ${dropTarget === `lan:${p.id}` ? "over" : ""}`} data-drop={`lan:${p.id}`}>
                         <span className="os"><OsIcon os={p.os_type} type={p.device_type} size={18} /></span>
@@ -418,7 +444,7 @@ export default function App() {
           <>
             <div className="dialog-head">
               <div>
-                <p className="eyebrow" style={{ marginBottom: 8 }}>{t("incoming")} · <b>{req.via === "online" ? "P2P" : "LAN"}</b></p>
+                <p className="eyebrow" style={{ marginBottom: 8 }}>{t("incoming")} · <b>{req.via === "online" ? "P2P" : req.via === "web" ? t("browser") : "LAN"}</b></p>
                 <h3>{req.peer}</h3>
                 <p className="sub">{t("wantsToSend", { n: req.file_count, size: formatBytes(req.total_size) })}</p>
               </div>
@@ -478,6 +504,36 @@ export default function App() {
           </>
         )}
       </Modal>
+
+      {/* Remove friend */}
+      <Modal open={!!removing} onClose={() => setRemoving(null)}>
+        {removing && (
+          <>
+            <div className="dialog-head" style={{ alignItems: "center" }}>
+              <Avatar id={removing.id} name={removing.display_name} size={48} />
+              <div>
+                <h3>{t("confirmRemove", { name: removing.display_name })}</h3>
+                <p className="sub">{t("confirmRemoveSub")}</p>
+              </div>
+            </div>
+            <div className="dialog-actions">
+              <button className="btn btn-line" onClick={() => setRemoving(null)}>{t("cancel")}</button>
+              <button className="btn btn-danger" onClick={() => {
+                const f = removing;
+                setRemoving(null);
+                api.removeFriend(f.id).then(() => setFriends(l => l.filter(x => x.id !== f.id))).catch(e => toast(String(e)));
+              }}><Trash2 size={16} />{t("remove")}</button>
+            </div>
+          </>
+        )}
+      </Modal>
+
+      <WebShareDialog open={showWeb} status={web} onStatus={setWeb} onClose={() => setShowWeb(false)} onError={e => toast(e)}
+        onAdd={async () => {
+          const sel = await openDialog({ multiple: true, directory: false });
+          const paths = sel ? (Array.isArray(sel) ? sel : [sel]) : [];
+          if (paths.length) sendTo("web:", paths);
+        }} />
 
       <HotspotDialog open={showHotspot} isDesktop={isDesktop} info={hotspot} onInfo={setHotspot}
         onClose={() => setShowHotspot(false)} onError={e => toast(e)} />

@@ -52,6 +52,8 @@ pub struct LocalFile {
 pub enum Via {
     Lan,
     Online,
+    /// A browser (iPhone / iPad / Mac Safari, any phone or PC without the app) via `web.rs`.
+    Web,
 }
 
 #[derive(Serialize, Clone)]
@@ -342,7 +344,7 @@ where
 fn speed_limit(app: &AppHandle, via: Via) -> f64 {
     let s = app.state::<AppState>().settings();
     match via {
-        Via::Lan => s.speed_limit_lan_mbps,
+        Via::Lan | Via::Web => s.speed_limit_lan_mbps,
         Via::Online => s.speed_limit_online_mbps,
     }
 }
@@ -473,24 +475,12 @@ where
     let auto = match via {
         Via::Lan => settings.auto_accept_lan,
         Via::Online => settings.auto_accept_online,
+        Via::Web => false,
     };
     let accepted = if auto && known {
         true
     } else {
-        let (tx, rx) = oneshot::channel();
-        state.pending.lock().unwrap().insert(id.clone(), tx);
-        let ev = RequestEvent {
-            id: &id,
-            peer: &peer,
-            peer_id: peer_id.as_deref(),
-            via,
-            known,
-            file_count: manifest.files.len(),
-            total_size: total,
-            files: manifest.files.iter().take(5).map(|f| f.name.as_str()).collect(),
-        };
-        crate::desktop::on_request(&app, &id, serde_json::to_value(&ev).unwrap_or_default(), &peer, &display_name(&manifest.files));
-        let _ = app.emit("transfer_request", ev);
+        let rx = ask(&app, &id, &peer, peer_id.as_deref(), via, known, &manifest.files);
         let mut probe = [0u8; 1];
         let decision = tokio::select! {
             d = tokio::time::timeout(DECISION_TIMEOUT, rx) => Some(matches!(d, Ok(Ok(true)))),
@@ -565,6 +555,183 @@ where
     w.write_u8(1).await.map_err(io_err)?;
     w.shutdown().await.map_err(io_err)?;
     Ok(Outcome::Done(shown))
+}
+
+/// Shows the accept/decline prompt (UI, notification) and returns the channel the answer arrives on.
+fn ask(app: &AppHandle, id: &str, peer: &str, peer_id: Option<&str>, via: Via, known: bool, files: &[FileEntry]) -> oneshot::Receiver<bool> {
+    let (tx, rx) = oneshot::channel();
+    app.state::<AppState>().pending.lock().unwrap().insert(id.to_string(), tx);
+    let total = files.iter().map(|f| f.size).sum();
+    let ev = RequestEvent {
+        id,
+        peer,
+        peer_id,
+        via,
+        known,
+        file_count: files.len(),
+        total_size: total,
+        files: files.iter().take(5).map(|f| f.name.as_str()).collect(),
+    };
+    crate::desktop::on_request(app, id, serde_json::to_value(&ev).unwrap_or_default(), peer, &display_name(files));
+    let _ = app.emit("transfer_request", ev);
+    rx
+}
+
+// ── Browser transfers (web.rs): same prompt, progress and file handling, HTTP as transport ──
+
+pub type ByteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, String>> + Send>>;
+
+/// One file body uploaded by the browser. `done` answers the HTTP request.
+pub struct Upload {
+    pub index: usize,
+    pub body: ByteStream,
+    pub done: oneshot::Sender<Result<(), String>>,
+}
+
+/// Receives files a browser offered: asks the user, tells the browser the answer through `decided`,
+/// then takes the uploads (one HTTP request per file, in order) from `uploads`.
+pub async fn receive_uploads(
+    app: AppHandle,
+    id: String,
+    peer: String,
+    files: Vec<FileEntry>,
+    decided: oneshot::Sender<bool>,
+    mut uploads: tokio::sync::mpsc::Receiver<Upload>,
+) -> Result<Outcome, String> {
+    use futures_util::StreamExt;
+    if files.is_empty() || files.len() > MAX_FILES {
+        return Err("Protocol error: bad file list".into());
+    }
+    let rel: Vec<PathBuf> = files
+        .iter()
+        .map(|f| sanitize_name(&f.name).ok_or_else(|| format!("Rejected unsafe file name: {}", f.name)))
+        .collect::<Result<_, _>>()?;
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let rx = ask(&app, &id, &peer, None, Via::Web, true, &files);
+    let accepted = matches!(tokio::time::timeout(DECISION_TIMEOUT, rx).await, Ok(Ok(true)));
+    crate::desktop::request_closed(&app, &id);
+    let _ = decided.send(accepted);
+    if !accepted {
+        return Ok(Outcome::Rejected);
+    }
+
+    started(
+        &app,
+        StartedEvent {
+            id: &id,
+            direction: "receive",
+            peer: &peer,
+            via: Via::Web,
+            file_name: display_name(&files),
+            file_count: files.len(),
+            total,
+        },
+    );
+    let base = PathBuf::from(app.state::<AppState>().settings().download_path);
+    let mut progress = Progress::new(&app, &id, total, 0);
+    let mut limiter = Limiter::new(speed_limit(&app, Via::Web));
+    let mut shown: Option<PathBuf> = None;
+    for (i, (f, rp)) in files.iter().zip(&rel).enumerate() {
+        let mut up = tokio::time::timeout(Duration::from_secs(120), uploads.recv())
+            .await
+            .map_err(|_| "The browser stopped sending".to_string())?
+            .ok_or("The browser disconnected")?;
+        let res: Result<PathBuf, String> = async {
+            if up.index != i {
+                return Err("Protocol error: files out of order".into());
+            }
+            let target = base.join(rp);
+            let parent = target.parent().unwrap_or(&base);
+            tokio::fs::create_dir_all(parent).await.map_err(|e| format!("{}: {e}", parent.display()))?;
+            let part = part_path(&target);
+            let file = tokio::fs::File::create(&part).await.map_err(|e| format!("{}: {e}", part.display()))?;
+            let mut out = tokio::io::BufWriter::with_capacity(CHUNK, file);
+            let mut written = 0u64;
+            while let Some(chunk) = up.body.next().await {
+                let chunk = chunk.map_err(|e| format!("Upload interrupted: {e}"))?;
+                written += chunk.len() as u64;
+                if written > f.size {
+                    return Err(format!("{}: more data than announced", f.name));
+                }
+                out.write_all(&chunk).await.map_err(io_err)?;
+                progress.add(chunk.len() as u64);
+                limiter.wait(chunk.len()).await;
+            }
+            if written != f.size {
+                return Err(format!("{}: upload incomplete", f.name));
+            }
+            out.flush().await.map_err(io_err)?;
+            drop(out);
+            let fin = unique_path(&target);
+            tokio::fs::rename(&part, &fin).await.map_err(|e| format!("{}: {e}", fin.display()))?;
+            Ok(fin)
+        }
+        .await;
+        match res {
+            Ok(fin) => {
+                let _ = up.done.send(Ok(()));
+                if shown.is_none() {
+                    shown = Some(match rp.components().count() {
+                        1 => fin,
+                        _ => base.join(rp.components().next().unwrap()),
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(part_path(&base.join(rp)));
+                let _ = up.done.send(Err(e.clone()));
+                return Err(e);
+            }
+        }
+    }
+    progress.emit();
+    Ok(Outcome::Done(shown))
+}
+
+/// Streams one file to a browser download through `tx` (the HTTP response body).
+/// A browser that stops reading ends the transfer as cancelled, not failed.
+pub async fn send_to_browser(
+    app: AppHandle,
+    id: String,
+    peer: String,
+    file: LocalFile,
+    tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+) -> Result<Outcome, String> {
+    started(
+        &app,
+        StartedEvent {
+            id: &id,
+            direction: "send",
+            peer: &peer,
+            via: Via::Web,
+            file_name: display_name(std::slice::from_ref(&file.entry)),
+            file_count: 1,
+            total: file.entry.size,
+        },
+    );
+    let mut src = tokio::fs::File::open(&file.path).await.map_err(|e| format!("{}: {e}", file.entry.name))?;
+    let mut progress = Progress::new(&app, &id, file.entry.size, 0);
+    let mut limiter = Limiter::new(speed_limit(&app, Via::Web));
+    let mut left = file.entry.size;
+    while left > 0 {
+        let mut buf = vec![0u8; (left as usize).min(CHUNK)];
+        let n = src.read(&mut buf).await.map_err(io_err)?;
+        if n == 0 {
+            return Err(format!("{}: file shrank while sending", file.entry.name));
+        }
+        buf.truncate(n);
+        if tx.send(Ok(bytes::Bytes::from(buf))).await.is_err() {
+            crate::desktop::cancel(&app, &id);
+            return Err("The browser stopped the download".into());
+        }
+        left -= n as u64;
+        progress.add(n as u64);
+        limiter.wait(n).await;
+    }
+    progress.emit();
+    // Dropping the sender ends the response body once the last chunks drain.
+    drop(tx);
+    Ok(Outcome::Done(None))
 }
 
 fn part_path(target: &Path) -> PathBuf {
