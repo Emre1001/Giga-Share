@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Copy, Check, QrCode, Send, Pencil, Trash2, UserPlus, Upload, Search, Share2, Loader2 } from "lucide-react";
+import { Copy, Check, QrCode, Send, Pencil, Trash2, UserPlus, Upload, Search, Share2, Loader2, MoreVertical } from "lucide-react";
 import { stagger, type Friend, type P2pStatus, type Peer } from "../lib/api";
 import { Avatar } from "./Avatar";
 import { AddFriendDialog } from "./AddFriendDialog";
+import { Modal } from "./Modal";
 import { useT } from "../lib/i18n";
 
 interface Props {
@@ -28,6 +29,9 @@ export function Friends(props: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [query, setQuery] = useState("");
+  /** Phones: rename / remove live in a small menu (no room for the inline buttons). */
+  const [menu, setMenu] = useState<Friend | null>(null);
+  const startEdit = (f: Friend) => { setEditing(f.id); setEditName(f.display_name); };
 
   const copy = async () => {
     if (!p2p.friend_code) return;
@@ -121,8 +125,9 @@ export function Friends(props: Props) {
                       </span>
                     )}
                     <span className="acts">
-                      <button className="icon-btn hide-sm" title={t("rename")} onClick={() => { setEditing(f.id); setEditName(f.display_name); }}><Pencil /></button>
+                      <button className="icon-btn hide-sm" title={t("rename")} onClick={() => startEdit(f)}><Pencil /></button>
                       <button className="icon-btn hide-sm" title={t("remove")} onClick={() => onRemove(f)}><Trash2 /></button>
+                      <button className="icon-btn show-sm" title={t("friendOptions")} aria-label={t("friendOptions")} onClick={() => setMenu(f)}><MoreVertical /></button>
                       <button className="btn btn-primary btn-sm" onClick={() => onPick(f)}><Send />{t("send")}</button>
                     </span>
                   </motion.div>
@@ -132,6 +137,25 @@ export function Friends(props: Props) {
           </motion.div>
         )}
       </motion.div>
+
+      <Modal open={!!menu} onClose={() => setMenu(null)}>
+        {menu && (
+          <>
+            <div className="dialog-head" style={{ alignItems: "center" }}>
+              <Avatar id={menu.id} name={menu.display_name} size={48} />
+              <div className="ellipsis">
+                <h3 className="ellipsis">{menu.display_name}</h3>
+                <p className="sub">{t("friendOptions")}</p>
+              </div>
+            </div>
+            <div className="menu-list">
+              <button className="btn btn-line" onClick={() => { const f = menu; setMenu(null); startEdit(f); }}><Pencil />{t("rename")}</button>
+              <button className="btn btn-danger" onClick={() => { const f = menu; setMenu(null); onRemove(f); }}><Trash2 />{t("remove")}</button>
+              <button className="btn btn-ghost" onClick={() => setMenu(null)}>{t("cancel")}</button>
+            </div>
+          </>
+        )}
+      </Modal>
 
       <AddFriendDialog
         tab={adding}

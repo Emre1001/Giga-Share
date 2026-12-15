@@ -61,7 +61,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwQkE1NjVCOUZENUJFNDQKUldSRXZ0V2ZXMWE2c0FTeUZ6cWdmck9SNENOaFRhTjUrWFh2MTFpYWVDWEdPdldMSG1KeXJPUkoK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhGRjEwNThGRjQxMTgzNzAKUldSd2d4SDBqd1h4ajdFKzN4bGRMOGdJYmlrcHdLQmtIM0ZIZVFhYmNCRE41RkMxZW1zUG56eXkK",
       "endpoints": [
         "https://github.com/Emre1001/Giga-Share/releases/latest/download/latest.json"
       ],

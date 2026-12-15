@@ -4,8 +4,9 @@
 #
 # Needs: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm
 #        mingw-w64 nsis openjdk-17-jdk, Android SDK + NDK (ANDROID_HOME / NDK_HOME)
-# APK signing: GIGASHARE_KEYSTORE / GIGASHARE_KEY_ALIAS / GIGASHARE_KEY_PASS,
-#              otherwise the Android debug keystore (~/.android/debug.keystore).
+# APK signing: GIGASHARE_KEYSTORE / GIGASHARE_KEY_ALIAS / GIGASHARE_KEY_PASS, by default the release
+#              keystore ~/.android/giga-share-release.p12 (alias gigashare, password in .pass next to it).
+#              Every APK since 1.1.0 must be signed with it, or it will not install over the old one.
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT=dist-apps
@@ -53,14 +54,10 @@ if [[ $only == all || $only == android ]]; then
   npx tauri android build --apk --target aarch64 armv7 --config "{\"bundle\":{\"android\":{\"versionCode\":$VC}}}"
   UNSIGNED=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk)
   BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-  KS=${GIGASHARE_KEYSTORE:-$HOME/.android/debug.keystore}
-  ALIAS=${GIGASHARE_KEY_ALIAS:-androiddebugkey}
-  PASS=${GIGASHARE_KEY_PASS:-android}
-  if [[ ! -f $KS ]]; then
-    mkdir -p "$(dirname "$KS")"
-    keytool -genkeypair -keystore "$KS" -alias "$ALIAS" -storepass "$PASS" -keypass "$PASS" \
-      -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-  fi
+  KS=${GIGASHARE_KEYSTORE:-$HOME/.android/giga-share-release.p12}
+  ALIAS=${GIGASHARE_KEY_ALIAS:-gigashare}
+  PASS=${GIGASHARE_KEY_PASS:-$(cat "${KS%.p12}.pass" 2>/dev/null || true)}
+  [[ -f $KS && -n $PASS ]] || { echo "Release keystore $KS (or its password) missing" >&2; exit 1; }
   "$BT"/zipalign -f -p 4 "$UNSIGNED" "$OUT"/aligned.apk
   "$BT"/apksigner sign --ks "$KS" --ks-key-alias "$ALIAS" --ks-pass "pass:$PASS" --key-pass "pass:$PASS" \
     --out "$OUT"/Giga-Share.apk "$OUT"/aligned.apk

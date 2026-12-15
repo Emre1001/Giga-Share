@@ -161,37 +161,6 @@ pub async fn hotspot_stop() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn web_status(app: AppHandle) -> crate::web::WebStatus {
-    crate::web::status(&app)
-}
-
-#[tauri::command]
-pub fn web_start(app: AppHandle) -> Result<crate::web::WebStatus, String> {
-    crate::web::start(&app)
-}
-
-#[tauri::command]
-pub fn web_stop(app: AppHandle) {
-    crate::web::stop(&app)
-}
-
-#[tauri::command]
-pub async fn web_share(app: AppHandle, paths: Vec<String>) -> Result<crate::web::WebStatus, String> {
-    let paths = resolve_paths(&app, paths)?;
-    crate::web::share(&app, &paths)
-}
-
-#[tauri::command]
-pub fn web_unshare(app: AppHandle, id: Option<String>) -> crate::web::WebStatus {
-    crate::web::unshare(&app, id)
-}
-
-#[tauri::command]
-pub fn web_reset_link(app: AppHandle) -> crate::web::WebStatus {
-    crate::web::reset_link(&app)
-}
-
-#[tauri::command]
 pub fn remove_friend(state: State<AppState>, id: String) -> Result<(), String> {
     let mut list = state.friends.lock().unwrap();
     list.retain(|f| f.id != id);

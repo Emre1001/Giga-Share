@@ -1,27 +1,31 @@
-name: Build
+name: Build & release
 
+# Pushing a tag v{version} builds Windows, Linux and Android, signs everything and uploads it to the
+# GitHub release of that tag (created if missing), together with the updater manifest latest.json.
+# Secrets: TAURI_SIGNING_PRIVATE_KEY (contents of ~/.tauri/giga-share.key, no password),
+#          ANDROID_KEYSTORE_B64 (base64 of ~/.android/giga-share-release.p12, alias "gigashare"),
+#          ANDROID_KEY_PASS (its password).
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload to (e.g. v1.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
-  build:
+  desktop:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04
-            artifacts: |
-              src-tauri/target/release/bundle/deb/*.deb
-              src-tauri/target/release/bundle/rpm/*.rpm
-              src-tauri/target/release/bundle/appimage/*.AppImage
-              src-tauri/target/release/bundle/appimage/*.AppImage.sig
-          - os: windows-latest
-            artifacts: |
-              src-tauri/target/release/bundle/nsis/*.exe
-              src-tauri/target/release/bundle/nsis/*.exe.sig
-              src-tauri/target/release/bundle/msi/*.msi
+        os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -40,12 +44,111 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf rpm
       - run: npm ci
       - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: npx tauri build
+      - name: Build
+        shell: bash
         env:
-          # In-app updater signature (secret = contents of ~/.tauri/giga-share.key)
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then npx tauri build --bundles deb,rpm,appimage; else npx tauri build --bundles nsis,msi; fi
+      - name: Collect
+        shell: bash
+        run: |
+          V=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          B=src-tauri/target/release/bundle
+          mkdir -p out
+          if [[ $RUNNER_OS == Linux ]]; then
+            cp "$B"/deb/Giga-Share_"$V"_amd64.deb out/Giga-Share.deb
+            cp "$B"/rpm/Giga-Share-"$V"-1.x86_64.rpm out/Giga-Share.rpm
+            cp "$B"/appimage/Giga-Share_"$V"_amd64.AppImage out/Giga-Share.AppImage
+            cp "$B"/appimage/Giga-Share_"$V"_amd64.AppImage.sig out/Giga-Share.AppImage.sig
+          else
+            cp "$B"/nsis/Giga-Share_"$V"_x64-setup.exe out/Giga-Share-Setup.exe
+            cp "$B"/nsis/Giga-Share_"$V"_x64-setup.exe.sig out/Giga-Share-Setup.exe.sig
+            cp "$B"/msi/Giga-Share_"$V"_x64_en-US.msi out/Giga-Share.msi
+            mkdir -p portable/Giga-Share-Portable
+            cp src-tauri/target/release/giga-share.exe portable/Giga-Share-Portable/Giga-Share.exe
+            touch portable/Giga-Share-Portable/portable.marker
+            (cd portable && 7z a -tzip ../out/Giga-Share-Portable.zip Giga-Share-Portable > /dev/null)
+          fi
+          ls -la out
       - uses: actions/upload-artifact@v4
         with:
-          name: giga-share-${{ runner.os }}
-          path: ${{ matrix.artifacts }}
+          name: desktop-${{ runner.os }}
+          path: out/*
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Android SDK
+        run: |
+          yes | "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager "platforms;android-37" "ndk;27.2.12479018" > /dev/null || true
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - run: npm ci
+      - name: Build APK
+        run: |
+          # versionCode = minutes since 2020: always rising, independent of the version name.
+          VC=$(( ($(date +%s) - 1577836800) / 60 ))
+          npx tauri android build --apk --target aarch64 armv7 --config "{\"bundle\":{\"android\":{\"versionCode\":$VC}}}"
+      - name: Sign
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP"/release.p12
+          UNSIGNED=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          mkdir -p out
+          "$BT"/zipalign -f -p 4 "$UNSIGNED" "$RUNNER_TEMP"/aligned.apk
+          "$BT"/apksigner sign --ks "$RUNNER_TEMP"/release.p12 --ks-type PKCS12 --ks-key-alias gigashare \
+            --ks-pass env:ANDROID_KEY_PASS --key-pass env:ANDROID_KEY_PASS --out out/Giga-Share.apk "$RUNNER_TEMP"/aligned.apk
+          "$BT"/apksigner verify --print-certs out/Giga-Share.apk | head -3
+          rm -f "$RUNNER_TEMP"/release.p12
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/Giga-Share.apk
+
+  release:
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+          merge-multiple: true
+      - name: Updater manifest
+        run: |
+          V=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          V="$V" node -e '
+          const fs = require("fs"), V = process.env.V;
+          const url = f => `https://github.com/Emre1001/Giga-Share/releases/download/v${V}/${f}`;
+          const platforms = {};
+          for (const [key, file] of [["windows-x86_64", "Giga-Share-Setup.exe"], ["linux-x86_64", "Giga-Share.AppImage"]])
+            platforms[key] = { signature: fs.readFileSync(`dl/${file}.sig`, "utf8").trim(), url: url(file) };
+          fs.writeFileSync("dl/latest.json", JSON.stringify({ version: V, notes: "", pub_date: new Date().toISOString(), platforms }, null, 2));
+          '
+          ls -la dl
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "Giga-Share ${TAG#v}" --notes "" --latest=false
+          gh release upload "$TAG" dl/* --clobber
