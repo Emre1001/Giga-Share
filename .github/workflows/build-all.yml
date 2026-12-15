@@ -97,9 +97,14 @@ jobs:
           workspaces: src-tauri
       - name: Android SDK
         run: |
-          yes | "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-          "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager "platforms;android-37" "ndk;27.2.12479018" > /dev/null || true
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          SDKM="$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-37" || echo "platform 37 not installable here; Gradle tries itself"
+          # The runner's preinstalled NDK (any recent one builds the Rust libs).
+          NDK=${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}
+          [[ -d $NDK ]] || NDK=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)
+          echo "Using NDK $NDK"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
       - run: npm ci
       - name: Build APK
         run: |
