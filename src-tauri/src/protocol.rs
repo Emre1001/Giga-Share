@@ -15,6 +15,9 @@
 //!
 //! Version 3 ("GSH3", versions before 1.2): the receiver answers with bare offsets and there are no hashes.
 //! It is only ever answered with offset 0, because nothing proves that an old `.part` is the same file.
+//!
+//! Folders are not packed: names carry the path inside the folder. Since 1.2.1 the manifest also has the
+//! modification time of each file and the empty folders (`dirs`); older versions ignore both.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -31,6 +34,7 @@ use crate::state::AppState;
 
 const MAX_JSON: u32 = 16 << 20;
 const MAX_FILES: usize = 100_000;
+const TOO_MANY: &str = "Too many files for one transfer. Send them in parts or as an archive.";
 const CHUNK: usize = 256 * 1024;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long an interrupted download waits for the sender to come back before it counts as failed.
@@ -43,6 +47,9 @@ pub struct FileEntry {
     /// Relative path with `/` separators.
     pub name: String,
     pub size: u64,
+    /// Last modification, in milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -53,6 +60,9 @@ pub struct Manifest {
     pub total_size: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session: String,
+    /// Empty folders, named like files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,11 +79,100 @@ pub struct LocalFile {
 }
 
 impl LocalFile {
-    fn open(&self) -> std::io::Result<std::fs::File> {
-        match &self.handle {
-            Some(h) => h.try_clone(),
-            None => std::fs::File::open(&self.path),
+    /// Opened only when its turn comes: a folder can hold more files than a process may have open.
+    async fn open(&self) -> std::io::Result<std::fs::File> {
+        if let Some(h) = &self.handle {
+            return h.try_clone();
         }
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "android")]
+            if let Some(uri) = path.to_str().filter(|p| p.starts_with("content://")) {
+                return crate::android::open_uri(uri);
+            }
+            std::fs::File::open(path)
+        })
+        .await?
+    }
+}
+
+/// What one send consists of.
+#[derive(Default)]
+pub struct Bundle {
+    pub files: Vec<LocalFile>,
+    /// Empty folders.
+    pub dirs: Vec<String>,
+}
+
+impl Bundle {
+    pub fn check(self) -> Result<Self, String> {
+        match self.files.len() + self.dirs.len() {
+            0 => Err("Nothing to send".into()),
+            n if n > MAX_FILES => Err(TOO_MANY.into()),
+            _ => Ok(self),
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.entry.size).sum()
+    }
+}
+
+/// One selected thing: a file, or a folder with everything in it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Top {
+    pub name: String,
+    pub folder: bool,
+    pub files: usize,
+    pub size: u64,
+}
+
+fn tops<'a>(files: impl Iterator<Item = (&'a str, u64)>, dirs: &'a [String]) -> Vec<Top> {
+    let mut out: Vec<Top> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for (name, size, is_dir) in files.map(|(n, s)| (n, s, false)).chain(dirs.iter().map(|d| (d.as_str(), 0, true))) {
+        let (top, folder) = match name.split_once('/') {
+            Some((t, _)) => (t, true),
+            None => (name, is_dir),
+        };
+        let i = *at.entry(top).or_insert_with(|| {
+            out.push(Top { name: clean_text(top, 200), folder, files: 0, size: 0 });
+            out.len() - 1
+        });
+        out[i].folder |= folder;
+        out[i].files += usize::from(!is_dir);
+        out[i].size = out[i].size.saturating_add(size);
+    }
+    out
+}
+
+fn manifest_tops(m: &Manifest) -> Vec<Top> {
+    tops(m.files.iter().map(|f| (f.name.as_str(), f.size)), &m.dirs)
+}
+
+/// "Holiday", or "Holiday + 2" for several things.
+fn title(tops: &[Top]) -> String {
+    match tops {
+        [] => String::new(),
+        [one] => one.name.clone(),
+        [first, rest @ ..] => format!("{} + {}", first.name, rest.len()),
+    }
+}
+
+pub fn millis(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
+    t.ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+}
+
+/// Best effort: a file with a new date is still the right file.
+fn set_mtime(path: &Path, ms: Option<u64>) {
+    use std::time::SystemTime;
+    let Some(t) = ms.and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))) else { return };
+    // The value comes from the other side: nothing from the future.
+    if t > SystemTime::now() + Duration::from_secs(24 * 3600) {
+        return;
+    }
+    if let Err(e) = std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_modified(t)) {
+        log::debug!("mtime of {}: {e}", path.display());
     }
 }
 
@@ -152,6 +251,8 @@ struct StartedEvent<'a> {
     secure: bool,
     file_name: String,
     file_count: usize,
+    /// The whole transfer is one folder (then `file_name` is its name).
+    folder: bool,
     total: u64,
 }
 
@@ -164,6 +265,9 @@ struct ProgressEvent<'a> {
     speed: f64,
     /// "direct" or "relay", when known.
     route: Option<&'static str>,
+    /// Which file is on its way, counted from 1, and its name.
+    index: usize,
+    file: &'a str,
 }
 
 #[derive(Serialize, Clone)]
@@ -177,7 +281,11 @@ struct RequestEvent<'a> {
     secure: bool,
     file_count: usize,
     total_size: u64,
-    files: Vec<&'a str>,
+    /// Files and folders as they were selected; the first few.
+    items: Vec<Top>,
+    item_count: usize,
+    /// For a single folder: the first few files inside, without the folder's name.
+    inside: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -196,8 +304,8 @@ fn started(app: &AppHandle, ev: StartedEvent) {
 }
 
 /// Shows an outgoing transfer right away, before the connection stands.
-pub fn send_started(app: &AppHandle, job: &Job, files: &[LocalFile]) {
-    let entries: Vec<FileEntry> = files.iter().map(|f| f.entry.clone()).collect();
+pub fn send_started(app: &AppHandle, job: &Job, what: &Bundle) {
+    let tops = tops(what.files.iter().map(|f| (f.entry.name.as_str(), f.entry.size)), &what.dirs);
     started(
         app,
         StartedEvent {
@@ -206,9 +314,10 @@ pub fn send_started(app: &AppHandle, job: &Job, files: &[LocalFile]) {
             peer: job.peer,
             via: job.via,
             secure: job.secure,
-            file_name: display_name(&entries),
-            file_count: entries.len(),
-            total: entries.iter().map(|e| e.size).sum(),
+            file_name: title(&tops),
+            file_count: what.files.len(),
+            folder: matches!(&tops[..], [one] if one.folder),
+            total: what.size(),
         },
     );
 }
@@ -271,8 +380,9 @@ pub fn clean_text(s: &str, max: usize) -> String {
 }
 
 /// Expands directories recursively. Names keep the selected folder as top-level component.
-pub fn collect_files(paths: &[String]) -> Result<Vec<LocalFile>, String> {
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<LocalFile>) -> std::io::Result<()> {
+pub fn collect_files(paths: &[String]) -> Result<Bundle, String> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Bundle) -> std::io::Result<()> {
+        let before = out.files.len() + out.dirs.len();
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
@@ -281,14 +391,18 @@ pub fn collect_files(paths: &[String]) -> Result<Vec<LocalFile>, String> {
             if ft.is_dir() {
                 walk(&e.path(), &name, out)?;
             } else if ft.is_file() {
-                out.push(LocalFile { path: e.path(), entry: FileEntry { name, size: e.metadata()?.len() }, handle: None });
+                let meta = e.metadata()?;
+                out.files.push(LocalFile { path: e.path(), entry: FileEntry { name, size: meta.len(), mtime: millis(meta.modified()) }, handle: None });
             }
             // Symlinks are skipped: they can loop or point outside the selection.
+        }
+        if out.files.len() + out.dirs.len() == before {
+            out.dirs.push(prefix.to_string());
         }
         Ok(())
     }
 
-    let mut out = Vec::new();
+    let mut out = Bundle::default();
     for p in paths {
         let path = PathBuf::from(p);
         let meta = std::fs::metadata(&path).map_err(|e| format!("{p}: {e}"))?;
@@ -299,13 +413,10 @@ pub fn collect_files(paths: &[String]) -> Result<Vec<LocalFile>, String> {
         if meta.is_dir() {
             walk(&path, &name, &mut out).map_err(|e| format!("{p}: {e}"))?;
         } else {
-            out.push(LocalFile { path, entry: FileEntry { name, size: meta.len() }, handle: None });
+            out.files.push(LocalFile { path, entry: FileEntry { name, size: meta.len(), mtime: millis(meta.modified()) }, handle: None });
         }
     }
-    if out.is_empty() {
-        return Err("Nothing to send (empty folder?)".into());
-    }
-    Ok(out)
+    out.check()
 }
 
 /// Turns a remote-supplied name into a safe relative path. Trust boundary: never
@@ -358,7 +469,7 @@ fn unique_path(path: &Path) -> PathBuf {
 async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, v: &T) -> Result<(), Fail> {
     let data = serde_json::to_vec(v).map_err(|e| e.to_string())?;
     if data.len() > MAX_JSON as usize {
-        return Err("Too many files for one transfer. Send them in parts or as an archive.".into());
+        return Err(TOO_MANY.into());
     }
     w.write_u32(data.len() as u32).await.map_err(net)?;
     w.write_all(&data).await.map_err(net)?;
@@ -397,14 +508,22 @@ struct Progress<'a> {
     last_bytes: u64,
     speed: f64,
     last_native: Instant,
+    index: usize,
+    count: usize,
+    file: String,
 }
 
 impl<'a> Progress<'a> {
-    fn new(app: &'a AppHandle, id: &'a str, link: Option<&'a dyn Link>, total: u64, done: u64) -> Self {
+    fn new(app: &'a AppHandle, id: &'a str, link: Option<&'a dyn Link>, total: u64, done: u64, count: usize) -> Self {
         let now = Instant::now();
-        let p = Self { app, id, link, total, done, last_emit: now, last_bytes: done, speed: 0.0, last_native: now };
+        let p = Self { app, id, link, total, done, last_emit: now, last_bytes: done, speed: 0.0, last_native: now, index: 0, count, file: String::new() };
         p.emit();
         p
+    }
+
+    fn next_file(&mut self, name: &str) {
+        self.index += 1;
+        self.file = clean_text(name, 300);
     }
 
     fn add(&mut self, n: u64) {
@@ -419,13 +538,21 @@ impl<'a> Progress<'a> {
         }
         if self.last_native.elapsed() >= Duration::from_secs(1) {
             self.last_native = Instant::now();
-            crate::desktop::on_progress(self.app, self.id, self.done, self.total, self.speed);
+            crate::desktop::on_progress(self.app, self.id, self.done, self.total, self.speed, (self.index, self.count));
         }
     }
 
     fn emit(&self) {
         let route = self.link.and_then(|l| l.route());
-        let _ = self.app.emit("transfer_progress", ProgressEvent { id: self.id, bytes: self.done, total: self.total, speed: self.speed, route });
+        let _ = self.app.emit("transfer_progress", ProgressEvent {
+            id: self.id,
+            bytes: self.done,
+            total: self.total,
+            speed: self.speed,
+            route,
+            index: self.index,
+            file: &self.file,
+        });
     }
 }
 
@@ -461,21 +588,6 @@ fn speed_limit(app: &AppHandle, via: Via) -> f64 {
     }
 }
 
-fn display_name(files: &[FileEntry]) -> String {
-    match files {
-        [one] => one.name.rsplit('/').next().unwrap_or(&one.name).to_string(),
-        _ => {
-            // A single dropped folder shows as the folder name.
-            let top = files[0].name.split('/').next().unwrap_or("");
-            if files.iter().all(|f| f.name.starts_with(&format!("{top}/"))) {
-                top.to_string()
-            } else {
-                format!("{} files", files.len())
-            }
-        }
-    }
-}
-
 /// BLAKE3 of the first `len` bytes; `None` if the file is shorter.
 fn hash_prefix(mut f: std::fs::File, len: u64) -> std::io::Result<Option<blake3::Hasher>> {
     use std::io::{Read, Seek};
@@ -500,13 +612,13 @@ async fn hash_prefix_async(f: std::io::Result<std::fs::File>, len: u64) -> Optio
     tokio::task::spawn_blocking(move || hash_prefix(f, len)).await.ok()?.ok()?
 }
 
-/// Sends `files` over an open connection. `send_started` was called before.
-pub async fn send<R, W>(app: &AppHandle, r: R, w: W, job: &Job<'_>, files: &[LocalFile]) -> Result<Outcome, Fail>
+/// Sends everything over an open connection. `send_started` was called before.
+pub async fn send<R, W>(app: &AppHandle, r: R, w: W, job: &Job<'_>, what: &Bundle) -> Result<Outcome, Fail>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    send_linked(app, r, w, job, files, None).await
+    send_linked(app, r, w, job, what, None).await
 }
 
 pub async fn send_linked<R, W>(
@@ -514,7 +626,7 @@ pub async fn send_linked<R, W>(
     mut r: R,
     mut w: W,
     job: &Job<'_>,
-    files: &[LocalFile],
+    what: &Bundle,
     link: Option<&dyn Link>,
 ) -> Result<Outcome, Fail>
 where
@@ -522,13 +634,15 @@ where
     W: AsyncWrite + Unpin,
 {
     let v4 = job.proto >= 4;
-    let total: u64 = files.iter().map(|f| f.entry.size).sum();
+    let files = &what.files;
+    let total = what.size();
     let manifest = Manifest {
         sender_name: app.state::<AppState>().settings().device_name,
         sender_os: crate::state::os_type().into(),
         files: files.iter().map(|f| f.entry.clone()).collect(),
         total_size: total,
         session: if v4 { job.session.into() } else { String::new() },
+        dirs: what.dirs.clone(),
     };
     // Before the receiver has accepted, a lost connection ends the attempt: they would be asked twice.
     let decision = async {
@@ -540,7 +654,11 @@ where
             .map_err(net)
     }
     .await
-    .map_err(|f: Fail| Fail { retry: false, ..f })?;
+    .map_err(|f: Fail| match files.is_empty() && f.retry {
+        // Before 1.2.1 a list without files was a protocol error.
+        true => Fail::from("The other device needs Giga-Share 1.2.1 or later to receive empty folders"),
+        false => Fail { retry: false, ..f },
+    })?;
     match decision {
         1 => {}
         2 => return Err("Not enough free space on the receiving device".into()),
@@ -555,7 +673,7 @@ where
         }
         let mut offsets = Vec::with_capacity(files.len());
         for (h, f) in have.iter().zip(files) {
-            let hasher = if h.o > 0 && h.o <= f.entry.size { hash_prefix_async(f.open(), h.o).await } else { None };
+            let hasher = if h.o > 0 && h.o <= f.entry.size { hash_prefix_async(f.open().await, h.o).await } else { None };
             let hasher = hasher.filter(|x| x.finalize().to_hex().as_str() == h.h);
             offsets.push(if hasher.is_some() { h.o } else { 0 });
             hashers.push(hasher);
@@ -570,17 +688,21 @@ where
     }
     hashers.resize_with(files.len(), || None);
 
-    let mut progress = Progress::new(app, job.id, link, total, offsets.iter().sum());
+    let mut progress = Progress::new(app, job.id, link, total, offsets.iter().sum(), files.len());
     let mut limiter = Limiter::new(speed_limit(app, job.via));
     let mut buf = vec![0u8; CHUNK];
     for ((f, off), hasher) in files.iter().zip(offsets).zip(hashers) {
         let name = &f.entry.name;
+        progress.next_file(name);
         let mut hasher = hasher.unwrap_or_default();
         let mut left = f.entry.size - off;
         if left > 0 {
             let local = |e: std::io::Error| Fail::from(format!("{name}: {e}"));
-            let mut file = tokio::fs::File::from_std(f.open().map_err(local)?);
-            file.seek(std::io::SeekFrom::Start(off)).await.map_err(local)?;
+            let mut file = tokio::fs::File::from_std(f.open().await.map_err(local)?);
+            // A handle may stand anywhere after an earlier attempt; what was just opened may not be seekable at all.
+            if off > 0 || f.handle.is_some() {
+                file.seek(std::io::SeekFrom::Start(off)).await.map_err(local)?;
+            }
             while left > 0 {
                 let want = left.min(buf.len() as u64) as usize;
                 let got = file.read(&mut buf[..want]).await.map_err(local)?;
@@ -614,7 +736,16 @@ where
     Ok(Outcome::Done(None))
 }
 
-async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Manifest, Vec<PathBuf>, u64), Fail> {
+struct Head {
+    proto: u8,
+    manifest: Manifest,
+    /// Safe relative paths of the files and of the empty folders.
+    rel: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    total: u64,
+}
+
+async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<Head, Fail> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).await.map_err(net)?;
     let proto = match &magic {
@@ -623,16 +754,15 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Manifest, Vec
         _ => return Err("Incompatible sender".into()),
     };
     let manifest: Manifest = read_json(r).await?;
-    if manifest.files.is_empty() || manifest.files.len() > MAX_FILES || manifest.session.len() > 64 {
+    let count = manifest.files.len() + manifest.dirs.len();
+    if count == 0 || count > MAX_FILES || manifest.session.len() > 64 {
         return Err("Protocol error: bad file list".into());
     }
-    let rel = manifest
-        .files
-        .iter()
-        .map(|f| sanitize_name(&f.name).ok_or_else(|| format!("Rejected unsafe file name: {}", clean_text(&f.name, 80))))
-        .collect::<Result<Vec<_>, _>>()?;
+    let safe = |n: &String| sanitize_name(n).ok_or_else(|| format!("Rejected unsafe file name: {}", clean_text(n, 80)));
+    let rel = manifest.files.iter().map(|f| safe(&f.name)).collect::<Result<Vec<_>, _>>()?;
+    let dirs = manifest.dirs.iter().map(safe).collect::<Result<Vec<_>, _>>()?;
     let total = manifest.files.iter().try_fold(0u64, |a, f| a.checked_add(f.size)).ok_or("Protocol error: bad sizes")?;
-    Ok((proto, manifest, rel, total))
+    Ok(Head { proto, manifest, rel, dirs, total })
 }
 
 /// Handles one incoming connection from the first byte to the end. Returns whether it ended in order.
@@ -651,7 +781,7 @@ where
         Err(_) => return false,
     };
     let state = app.state::<AppState>();
-    let manifest = &head.1;
+    let manifest = &head.manifest;
     let takeover = CancellationToken::new();
     let skey = (src.peer_id.is_some() && !manifest.session.is_empty()).then(|| format!("{}:{}", src.key, manifest.session));
     let resumed = skey.as_ref().and_then(|k| {
@@ -693,7 +823,7 @@ async fn receive<R, W>(
     mut w: W,
     id: &str,
     src: &Source,
-    (proto, manifest, rel, total): (u8, Manifest, Vec<PathBuf>, u64),
+    Head { proto, manifest, rel, dirs, total }: Head,
     skey: Option<&str>,
     resumed: bool,
     takeover: &CancellationToken,
@@ -722,7 +852,7 @@ where
             let _ = w.shutdown().await;
             return Ok(Outcome::Rejected);
         }
-        let rx = ask(app, id, &peer, src, &manifest.files, total);
+        let rx = ask(app, id, &peer, src, &manifest, total);
         let mut probe = [0u8; 1];
         let decision = tokio::select! {
             d = tokio::time::timeout(DECISION_TIMEOUT, rx) => Some(matches!(d, Ok(Ok(true)))),
@@ -798,6 +928,7 @@ where
         o
     };
 
+    let tops = manifest_tops(&manifest);
     started(
         app,
         StartedEvent {
@@ -806,17 +937,19 @@ where
             peer: &peer,
             via: src.via,
             secure: src.secure,
-            file_name: display_name(&manifest.files),
+            file_name: title(&tops),
             file_count: manifest.files.len(),
+            folder: matches!(&tops[..], [one] if one.folder),
             total,
         },
     );
-    let mut progress = Progress::new(app, id, src.closed.as_deref(), total, offsets.iter().sum());
+    let mut progress = Progress::new(app, id, src.closed.as_deref(), total, offsets.iter().sum(), manifest.files.len());
     let mut limiter = Limiter::new(speed_limit(app, src.via));
     let mut buf = vec![0u8; CHUNK];
     let mut shown: Option<PathBuf> = None;
     for (i, f) in manifest.files.iter().enumerate() {
         let (rp, part, off) = (&rel[i], &paths[i], offsets[i]);
+        progress.next_file(&f.name);
         let mut fin = done.get(&i).filter(|_| off == f.size).map(|d| d.0.clone());
         let mut theirs = [0u8; 32];
         if fin.is_some() {
@@ -866,6 +999,8 @@ where
             let to = unique_path(&target);
             tokio::fs::rename(part, &to).await.map_err(|e| format!("{}: {e}", to.display()))?;
             mark_from_network(&to);
+            // Last: the mark above counts as a modification.
+            set_mtime(&to, f.mtime);
             if let Some(s) = state.sessions.lock().unwrap().get_mut(skey.unwrap_or_default()) {
                 s.done.insert(i, (to.clone(), blake3::Hash::from_bytes(theirs).to_hex().to_string()));
                 s.touched = Instant::now();
@@ -880,6 +1015,13 @@ where
             };
         }
     }
+    for d in &dirs {
+        let dir = base.join(d);
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("{}: {e}", dir.display()))?;
+        if shown.is_none() {
+            shown = d.components().next().map(|c| base.join(c));
+        }
+    }
     progress.emit();
     // Everything is on disk. If the connection dies now, the sender reconnects and finds it all done.
     w.write_u8(1).await.map_err(net)?;
@@ -888,10 +1030,16 @@ where
 }
 
 /// Shows the accept/decline prompt (UI, notification) and returns the channel the answer arrives on.
-fn ask(app: &AppHandle, id: &str, peer: &str, src: &Source, files: &[FileEntry], total: u64) -> oneshot::Receiver<bool> {
+fn ask(app: &AppHandle, id: &str, peer: &str, src: &Source, manifest: &Manifest, total: u64) -> oneshot::Receiver<bool> {
     let (tx, rx) = oneshot::channel();
     app.state::<AppState>().pending.lock().unwrap().insert(id.to_string(), tx);
-    let names: Vec<String> = files.iter().take(5).map(|f| clean_text(&f.name, 200)).collect();
+    let tops = manifest_tops(manifest);
+    let single = matches!(&tops[..], [one] if one.folder);
+    let inside = |f: &FileEntry| clean_text(f.name.split_once('/').map_or(f.name.as_str(), |x| x.1), 200);
+    let mut what = title(&tops);
+    if manifest.files.len() > 1 || single {
+        what = format!("{what} · {}", crate::desktop::text(app, "nFiles", &manifest.files.len().to_string()));
+    }
     let ev = RequestEvent {
         id,
         peer,
@@ -899,11 +1047,13 @@ fn ask(app: &AppHandle, id: &str, peer: &str, src: &Source, files: &[FileEntry],
         via: src.via,
         known: src.known,
         secure: src.secure,
-        file_count: files.len(),
+        file_count: manifest.files.len(),
         total_size: total,
-        files: names.iter().map(String::as_str).collect(),
+        items: tops.iter().take(5).cloned().collect(),
+        item_count: tops.len(),
+        inside: if single { manifest.files.iter().take(4).map(inside).collect() } else { Vec::new() },
     };
-    crate::desktop::on_request(app, id, serde_json::to_value(&ev).unwrap_or_default(), peer, &display_name(files), total);
+    crate::desktop::on_request(app, id, serde_json::to_value(&ev).unwrap_or_default(), peer, &what, total);
     let _ = app.emit("transfer_request", ev);
     rx
 }
@@ -1010,7 +1160,7 @@ mod tests {
 
     #[test]
     fn part_names_belong_to_one_sender_and_file() {
-        let f = |name: &str, size| FileEntry { name: name.into(), size };
+        let f = |name: &str, size| FileEntry { name: name.into(), size, mtime: None };
         let t = Path::new("dl").join("a.txt");
         assert_eq!(part_path(&t, "k", &f("a.txt", 5)), part_path(&t, "k", &f("a.txt", 5)));
         assert_ne!(part_path(&t, "k", &f("a.txt", 5)), part_path(&t, "k", &f("a.txt", 6)));
@@ -1026,6 +1176,56 @@ mod tests {
         assert_eq!(h(99), None);
         std::fs::remove_file(p).unwrap();
         assert!(free_space(&std::env::temp_dir()).unwrap() > 0);
+    }
+
+    #[test]
+    fn folders_keep_empty_subfolders_and_dates() {
+        let dir = std::env::temp_dir().join(format!("gs-dir-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("Urlaub");
+        std::fs::create_dir_all(root.join("leer").join("tief")).unwrap();
+        std::fs::create_dir_all(root.join("tag 1")).unwrap();
+        std::fs::write(root.join("tag 1").join("a.jpg"), b"abc").unwrap();
+        std::fs::write(root.join("b.txt"), b"hello").unwrap();
+        set_mtime(&root.join("b.txt"), Some(1_500_000_000_000));
+        let b = collect_files(&[root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(b.files.iter().map(|f| f.entry.name.as_str()).collect::<Vec<_>>(), ["Urlaub/b.txt", "Urlaub/tag 1/a.jpg"]);
+        assert_eq!(b.dirs, ["Urlaub/leer/tief"]);
+        assert_eq!(b.files[0].entry.mtime, Some(1_500_000_000_000));
+        // Dates from the future are not taken over.
+        set_mtime(&root.join("b.txt"), Some(u64::MAX / 2));
+        assert_eq!(millis(std::fs::metadata(root.join("b.txt")).unwrap().modified()), Some(1_500_000_000_000));
+        // An empty folder on its own can be sent too.
+        let b = collect_files(&[root.join("leer").join("tief").to_string_lossy().into_owned()]).unwrap();
+        assert_eq!((b.files.len(), b.dirs), (0, vec!["tief".to_string()]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn selection_is_shown_as_it_was_made() {
+        let dirs = vec!["Urlaub/leer".to_string(), "Neu".to_string()];
+        let t = tops([("Urlaub/a.jpg", 2), ("Urlaub/x/b.jpg", 3), ("c.txt", 4)].into_iter(), &dirs);
+        let top = |name: &str, folder, files, size| Top { name: name.into(), folder, files, size };
+        assert_eq!(t, [top("Urlaub", true, 2, 5), top("c.txt", false, 1, 4), top("Neu", true, 0, 0)]);
+        assert_eq!(title(&t), "Urlaub + 2");
+        assert_eq!(title(&t[..1]), "Urlaub");
+    }
+
+    #[tokio::test]
+    async fn manifests_of_both_versions_are_understood() {
+        async fn head(json: &str) -> Result<Head, Fail> {
+            let mut d = b"GSH4".to_vec();
+            d.extend((json.len() as u32).to_be_bytes());
+            d.extend(json.as_bytes());
+            read_head(&mut &d[..]).await
+        }
+        let m = |files: &str, more: &str| format!(r#"{{"sender_name":"a","sender_os":"b","total_size":0,"files":[{files}]{more}}}"#);
+        let old = head(&m(r#"{"name":"a.txt","size":1}"#, "")).await.unwrap();
+        assert!(old.dirs.is_empty() && old.manifest.files[0].mtime.is_none());
+        let new = head(&m(r#"{"name":"a.txt","size":1,"mtime":5}"#, r#","dirs":["x/y"]"#)).await.unwrap();
+        assert_eq!((new.dirs, new.manifest.files[0].mtime), (vec![PathBuf::from("x").join("y")], Some(5)));
+        assert!(head(&m("", r#","dirs":["x"]"#)).await.is_ok());
+        assert!(head(&m("", "")).await.is_err());
+        assert!(head(&m("", r#","dirs":["../x"]"#)).await.is_err());
     }
 
     #[tokio::test]

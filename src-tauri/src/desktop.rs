@@ -98,6 +98,11 @@ pub fn text(app: &AppHandle, key: &str, arg: &str) -> String {
         ("de", "sendingTo") => "Sende an {}",
         ("tr", "sendingTo") => "{} cihazına gönderiliyor",
         (_, "sendingTo") => "Sending to {}",
+        ("de", "nFiles") if arg == "1" => "1 Datei",
+        ("de", "nFiles") => "{} Dateien",
+        ("tr", "nFiles") => "{} dosya",
+        (_, "nFiles") if arg == "1" => "1 file",
+        (_, "nFiles") => "{} files",
         ("de", "accept") => "Annehmen",
         ("tr", "accept") => "Kabul et",
         (_, "accept") => "Accept",
@@ -218,12 +223,12 @@ pub fn human_size(n: u64) -> String {
 
 pub fn on_started(app: &AppHandle, id: &str, ev: serde_json::Value) {
     app.state::<AppState>().active.lock().unwrap().insert(id.to_string(), ev);
-    on_progress(app, id, 0, 0, 0.0);
+    on_progress(app, id, 0, 0, 0.0, (0, 0));
 }
 
-/// Called about once a second while bytes flow.
+/// Called about once a second while bytes flow. `file` is "number 37 of 248".
 #[allow(unused_variables)]
-pub fn on_progress(app: &AppHandle, id: &str, done: u64, total: u64, speed: f64) {
+pub fn on_progress(app: &AppHandle, id: &str, done: u64, total: u64, speed: f64, file: (usize, usize)) {
     #[cfg(target_os = "android")]
     {
         // Copy out first: posting takes a moment and must not hold the lock.
@@ -233,6 +238,9 @@ pub fn on_progress(app: &AppHandle, id: &str, done: u64, total: u64, speed: f64)
             let key = if ev["direction"] == "send" { "sendingTo" } else { "receivingFrom" };
             let percent = if total > 0 { (done as u128 * 100 / total as u128) as i32 } else { -1 };
             let mut body = ev["file_name"].as_str().unwrap_or_default().to_string();
+            if file.0 > 0 && file.1 > 1 {
+                body = format!("{body} · {}/{}", file.0, file.1);
+            }
             if speed > 0.0 {
                 let left = (total.saturating_sub(done) as f64 / speed) as u64;
                 body = format!("{body} · {}/s · {}:{:02}", human_size(speed as u64), left / 60, left % 60);

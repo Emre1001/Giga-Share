@@ -81,6 +81,8 @@ export interface StartedTransfer {
   secure: boolean;
   file_name: string;
   file_count: number;
+  /** All of it is one folder; `file_name` is its name. */
+  folder: boolean;
   total: number;
 }
 
@@ -93,14 +95,25 @@ export interface Transfer {
   route?: Route;
   name: string;
   count: number;
+  folder?: boolean;
+  /** The file on its way, counted from 1, and its path. */
+  index?: number;
+  file?: string;
   total: number;
   bytes: number;
   speed: number;
-  samples: number[];
   status: Status;
   error?: string;
   path?: string;
   at: number;
+}
+
+/** A file or folder as it was selected. */
+export interface PathInfo {
+  name: string;
+  folder: boolean;
+  files: number;
+  size: number;
 }
 
 export interface IncomingRequest {
@@ -112,7 +125,11 @@ export interface IncomingRequest {
   peer_id: string | null;
   file_count: number;
   total_size: number;
-  files: string[];
+  /** The first few selected things, out of `item_count`. */
+  items: PathInfo[];
+  item_count: number;
+  /** For a single folder: the first few files in it. */
+  inside: string[];
 }
 
 export interface FriendRequest {
@@ -146,6 +163,7 @@ export interface Bootstrap {
 export const api = {
   ready: () => invoke<Bootstrap>("frontend_ready"),
   updateSettings: (settings: Settings) => invoke<Settings>("update_settings", { settings }),
+  describePaths: (paths: string[]) => invoke<(PathInfo | null)[]>("describe_paths", { paths }),
   /** `peer` is the instance id of a nearby device. */
   sendLan: (peer: string, paths: string[]) => invoke<string>("send_lan", { peer, paths }),
   sendOnline: (friendId: string, paths: string[]) => invoke<string>("send_online", { friendId, paths }),
@@ -159,7 +177,6 @@ export const api = {
   markRead: (peer: string) => invoke("mark_read", { peer }),
   deleteChat: (peer: string) => invoke("delete_chat", { peer }),
   openLink: (url: string) => invoke("open_link", { url }),
-  createTextFile: (text: string) => invoke<string>("create_text_file", { text }),
   reveal: (path: string) => invoke("reveal_file", { path }),
   openReleases: () => invoke("open_releases"),
   openDownloads: () => invoke("open_download_folder"),
@@ -196,9 +213,14 @@ export const isToday = (at: number) => dayKey(at) === dayKey(Date.now());
 export const isYesterday = (at: number) => dayKey(at) === dayKey(Date.now() - 86_400_000);
 export const formatDay = (at: number) => new Date(at).toLocaleDateString(locale, { weekday: "short", day: "numeric", month: "short" });
 
+/** Folder picked on Android: `content://…/tree/…#name`. */
+const TREE = /^content:\/\/.*\/tree\/[^#]*#(.*)$/;
+
 /** File name of a path or an Android `content://` address ("" when that only carries a number). */
 export function baseName(p: string): string {
   if (p.startsWith("content://")) {
+    const tree = TREE.exec(p);
+    if (tree) return decodeURIComponent(tree[1]);
     let d = p;
     try { d = decodeURIComponent(p); } catch { /* keep the raw address */ }
     const last = d.split(/[/:]/).pop() ?? "";

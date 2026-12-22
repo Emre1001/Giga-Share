@@ -1,3 +1,5 @@
+import { reducedMotion } from "./motion";
+
 export type Theme = "system" | "light" | "dark";
 
 const sysDark = () => matchMedia("(prefers-color-scheme: dark)").matches;
@@ -21,7 +23,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if
 export function switchTheme(from: Theme, to: Theme, origin?: Element | null, commit?: () => void) {
   const root = document.documentElement;
   const run = () => { applyTheme(to); commit?.(); };
-  if (!origin || effective(from) === effective(to) || matchMedia("(prefers-reduced-motion: reduce)").matches) return run();
+  if (!origin || effective(from) === effective(to) || reducedMotion()) return run();
   const doc = document as Document & { startViewTransition?: (cb: () => void) => { ready: Promise<void>; finished: Promise<void> } };
   if (!doc.startViewTransition || !/Chrome\//.test(navigator.userAgent)) {
     root.classList.add("theme-fade");

@@ -5,9 +5,9 @@ use tauri::{AppHandle, Manager, State};
 use crate::friends::{self, Friend, Link};
 use crate::messages::{self, Message};
 use crate::p2p::{self, P2pStatus};
+use crate::protocol::{collect_files, Bundle};
 #[cfg(target_os = "android")]
-use crate::protocol::FileEntry;
-use crate::protocol::{collect_files, LocalFile};
+use crate::protocol::{FileEntry, LocalFile};
 use crate::state::{AppState, Peer, Settings};
 use crate::{desktop, discovery, transfer};
 
@@ -107,9 +107,42 @@ pub fn update_settings(app: AppHandle, state: State<AppState>, mut settings: Set
 }
 
 /// Opening and walking files can take a while: keep it off the async workers.
-async fn open_files(app: &AppHandle, paths: Vec<String>) -> Result<Vec<LocalFile>, String> {
+async fn open_files(app: &AppHandle, paths: Vec<String>) -> Result<Bundle, String> {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || resolve_files(&app, paths)).await.map_err(|e| e.to_string())?
+}
+
+/// What the tray shows for a selected path.
+#[derive(Serialize)]
+pub struct PathInfo {
+    name: String,
+    folder: bool,
+    files: usize,
+    size: u64,
+}
+
+/// One entry per path, `null` for what cannot be read.
+#[tauri::command]
+pub async fn describe_paths(paths: Vec<String>) -> Vec<Option<PathInfo>> {
+    let look = move || paths.iter().map(|p| describe(p)).collect();
+    tauri::async_runtime::spawn_blocking(look).await.unwrap_or_default()
+}
+
+fn describe(p: &str) -> Option<PathInfo> {
+    #[cfg(target_os = "android")]
+    if p.starts_with("content://") {
+        if !is_tree(p) {
+            return Some(PathInfo { name: crate::android::display_name(p)?, folder: false, files: 1, size: 0 });
+        }
+        let list = crate::android::list_tree(p).ok()?;
+        let files = list.iter().filter(|e| !e.dir);
+        let size = files.clone().map(|e| e.size.max(0) as u64).sum();
+        return Some(PathInfo { name: tree_name(p), folder: true, files: files.count(), size });
+    }
+    let path = std::path::Path::new(p);
+    let folder = path.is_dir();
+    let b = collect_files(&[p.to_string()]).ok()?;
+    Some(PathInfo { name: path.file_name()?.to_string_lossy().into_owned(), folder, files: b.files.len(), size: b.size() })
 }
 
 /// `peer` is the instance id of a nearby device.
@@ -236,16 +269,6 @@ pub fn rename_friend(state: State<AppState>, id: String, name: String) -> Result
     state.save_friends(&list)
 }
 
-#[tauri::command]
-pub fn create_text_file(app: AppHandle, text: String) -> Result<String, String> {
-    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("text");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let path = dir.join(format!("Text {secs}.txt"));
-    std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
 /// Desktop: shows the file in its folder. Android: opens it.
 #[tauri::command]
 pub fn reveal_file(path: String) -> Result<(), String> {
@@ -275,21 +298,85 @@ pub fn open_download_folder(state: State<AppState>) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn resolve_files(_app: &AppHandle, paths: Vec<String>) -> Result<Vec<LocalFile>, String> {
+fn resolve_files(_app: &AppHandle, paths: Vec<String>) -> Result<Bundle, String> {
     collect_files(&paths)
+}
+
+/// A folder picked on Android: `content://…/tree/…#name` (the name is added by `MainActivity.pickFolder`).
+#[cfg(target_os = "android")]
+fn is_tree(p: &str) -> bool {
+    p.starts_with("content://") && p.contains("/tree/")
+}
+
+#[cfg(target_os = "android")]
+fn tree_name(p: &str) -> String {
+    let raw = p.split_once('#').map(|x| x.1).unwrap_or_default();
+    let name = percent_decode(raw);
+    crate::protocol::sanitize_name(&name.replace('/', "_"))
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Folder".into())
+}
+
+#[cfg(target_os = "android")]
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Adds a picked folder. Its files are opened one after the other while sending.
+#[cfg(target_os = "android")]
+fn add_tree(p: &str, cache: &std::path::Path, out: &mut Bundle) -> Result<(), String> {
+    let root = tree_name(p);
+    for e in crate::android::list_tree(p)? {
+        let name = if e.name.is_empty() { root.clone() } else { format!("{root}/{}", e.name) };
+        if e.dir {
+            out.dirs.push(name);
+            continue;
+        }
+        let mtime = u64::try_from(e.mtime).ok().filter(|m| *m > 0);
+        if let Ok(size) = u64::try_from(e.size) {
+            out.files.push(LocalFile { path: e.uri.into(), entry: FileEntry { name, size, mtime }, handle: None });
+            continue;
+        }
+        // The provider does not say how long it is (cloud documents): only a copy can tell.
+        let dest = cache.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+        let mut src = crate::android::open_uri(&e.uri).map_err(|x| format!("{name}: {x}"))?;
+        let mut copy = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+        let size = std::io::copy(&mut src, &mut copy).map_err(|x| format!("{name}: {x}"))?;
+        out.files.push(LocalFile { path: dest, entry: FileEntry { name, size, mtime }, handle: None });
+    }
+    Ok(())
 }
 
 /// Android pickers return `content://` URIs. Normal files are sent straight from the provider;
 /// only what cannot be read that way (cloud documents, streams) is copied into the cache first.
 #[cfg(target_os = "android")]
-fn resolve_files(app: &AppHandle, paths: Vec<String>) -> Result<Vec<LocalFile>, String> {
+fn resolve_files(app: &AppHandle, paths: Vec<String>) -> Result<Bundle, String> {
     use std::io::{Read, Seek};
     use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
     let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("outgoing");
-    let mut out = Vec::new();
+    let mut out = Bundle::default();
+    let add = |out: &mut Bundle, p: String| -> Result<(), String> {
+        let b = collect_files(&[p])?;
+        out.files.extend(b.files);
+        out.dirs.extend(b.dirs);
+        Ok(())
+    };
     for p in paths {
         if !p.starts_with("content://") {
-            out.extend(collect_files(&[p])?);
+            add(&mut out, p)?;
+            continue;
+        }
+        if is_tree(&p) {
+            add_tree(&p, &dir, &mut out)?;
             continue;
         }
         let fp: FilePath = p.parse().map_err(|_| format!("Bad URI: {p}"))?;
@@ -310,16 +397,17 @@ fn resolve_files(app: &AppHandle, paths: Vec<String>) -> Result<Vec<LocalFile>, 
             && src.read(&mut probe).is_ok_and(|n| n == 1)
             && src.seek(std::io::SeekFrom::Start(0)).is_ok();
         if direct {
-            out.push(LocalFile { path: p.into(), entry: FileEntry { name, size }, handle: Some(std::sync::Arc::new(src)) });
+            let mtime = crate::protocol::millis(src.metadata().and_then(|m| m.modified()));
+            out.files.push(LocalFile { path: p.into(), entry: FileEntry { name, size, mtime }, handle: Some(std::sync::Arc::new(src)) });
             continue;
         }
         let dest = dir.join(uuid::Uuid::new_v4().simple().to_string()).join(name);
         std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
         let mut copy = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
         std::io::copy(&mut src, &mut copy).map_err(|e| e.to_string())?;
-        out.extend(collect_files(&[dest.to_string_lossy().into_owned()])?);
+        add(&mut out, dest.to_string_lossy().into_owned())?;
     }
-    Ok(out)
+    out.check()
 }
 
 #[tauri::command]

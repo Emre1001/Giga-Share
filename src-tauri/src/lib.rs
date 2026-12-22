@@ -70,6 +70,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::frontend_ready,
             commands::update_settings,
+            commands::describe_paths,
             commands::send_lan,
             commands::send_online,
             commands::respond_transfer,
@@ -77,7 +78,6 @@ pub fn run() {
             commands::add_friend,
             commands::remove_friend,
             commands::rename_friend,
-            commands::create_text_file,
             commands::reveal_file,
             commands::open_releases,
             commands::open_download_folder,

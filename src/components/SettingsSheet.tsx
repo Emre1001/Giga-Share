@@ -7,9 +7,10 @@ import { useT, LANG_NAMES, type LangSetting } from "../lib/i18n";
 import type { Theme } from "../lib/theme";
 import { useBackClose } from "../lib/back";
 import { DialogHead, Modal } from "./Modal";
+import { DrawnCheck } from "./Seal";
 import { Segmented } from "./Segmented";
 import { useNativeStatus } from "../lib/native";
-import { easeIn, item, softSpring, swap, useCompact } from "../lib/motion";
+import { easeIn, item, setMotion, softSpring, swap, useCompact, useMotionOn, useSystemReduced } from "../lib/motion";
 import { K_AUTO, autoCheckEnabled, type CheckResult } from "../lib/update";
 
 interface Props {
@@ -50,6 +51,7 @@ export function SettingsSheet({ open, settings, isDesktop, version, onClose, onS
   const { t } = useT();
   const compact = useCompact();
   const native = useNativeStatus();
+  const motionOn = useMotionOn(), systemReduced = useSystemReduced();
   const backdrop = useRef<HTMLDivElement>(null), panel = useRef<HTMLElement>(null);
   useBackClose(open, onClose, backdrop, panel);
   const [draft, setDraft] = useState(settings);
@@ -123,6 +125,7 @@ export function SettingsSheet({ open, settings, isDesktop, version, onClose, onS
                     { value: "dark", label: t("themeDark"), icon: <Moon /> },
                   ]} />
                 </div>
+                <Toggle title={t("animations")} sub={t(systemReduced ? "animationsSystem" : "animationsSub")} on={motionOn} onChange={setMotion} />
                 <button className="setting" onClick={() => setLangOpen(true)} aria-haspopup="dialog" data-open-lang>
                   <span className="grow"><b>{t("language")}</b></span>
                   <span className="value">{langSetting === "system" ? t("languageSystem") : LANG_NAMES[langSetting]}</span>
@@ -157,7 +160,7 @@ export function SettingsSheet({ open, settings, isDesktop, version, onClose, onS
                       <span className="grow"><b>{t(title)}</b><small>{t(sub)}</small></span>
                       <AnimatePresence mode="popLayout" initial={false}>
                         {native[k]
-                          ? <motion.span key="ok" className="granted" {...swap}><Check aria-label={t("allowed")} /></motion.span>
+                          ? <motion.span key="ok" className="granted" {...swap}><span role="img" aria-label={t("allowed")}><DrawnCheck /></span></motion.span>
                           : <motion.button key="ask" className="btn btn-primary btn-sm" onClick={ask} exit={{ opacity: 0, scale: 0.8 }}>{t("allow")}</motion.button>}
                       </AnimatePresence>
                     </div>

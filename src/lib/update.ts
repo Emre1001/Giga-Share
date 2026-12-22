@@ -26,10 +26,11 @@ interface GigaNative {
   requestBattery?(): void;
   /** P2P id of the conversation whose notification was tapped, or "". */
   takeChat?(): string;
+  pickFolder?(): void;
 }
 type UpdateEvent = { type: "progress"; percent: number } | { type: "handoff" } | { type: "error"; message: string };
 declare global {
-  interface Window { GigaNative?: GigaNative; __gsUpdate?: (e: UpdateEvent) => void }
+  interface Window { GigaNative?: GigaNative; __gsUpdate?: (e: UpdateEvent) => void; __gsFolder?: (uri: string) => void }
 }
 
 /** Release notes are Markdown; shown as plain text (never as HTML). */

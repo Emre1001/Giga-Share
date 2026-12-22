@@ -8,6 +8,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.ViewGroup
@@ -15,6 +16,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -38,6 +40,33 @@ class MainActivity : TauriActivity() {
   /** Conversation to open, from a tapped message notification. */
   private var openChat: String? = null
   private val updateDir get() = File(cacheDir, "updates")
+
+  private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+    if (tree != null) keepAccess(tree)
+    folderPicked(tree?.let { "$it#${Uri.encode(folderName(it))}" } ?: "")
+  }
+
+  /** The access has to outlive this activity: a transfer goes on after the app was swiped away. */
+  private fun keepAccess(tree: Uri) {
+    try {
+      contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      // Android keeps a limited number of them; the last few are enough.
+      contentResolver.persistedUriPermissions.sortedByDescending { it.persistedTime }.drop(16).forEach {
+        contentResolver.releasePersistableUriPermission(it.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+    } catch (e: SecurityException) { } // The provider grants it only for now.
+  }
+
+  private fun folderName(tree: Uri): String {
+    val id = DocumentsContract.getTreeDocumentId(tree)
+    return try { displayName(DocumentsContract.buildDocumentUriUsingTree(tree, id)) } catch (e: Exception) { null }
+      ?: id.substringAfterLast('/').substringAfterLast(':')
+  }
+
+  /** `uri` is empty when nothing was chosen. */
+  private fun folderPicked(uri: String) {
+    webView?.evaluateJavascript("window.__gsFolder && window.__gsFolder(${JSONObject.quote(uri)})", null)
+  }
 
   // Back closes the newest overlay in the web layer; only with nothing open does the system leave the app.
   private val backCallback = object : OnBackPressedCallback(true) {
@@ -161,6 +190,11 @@ class MainActivity : TauriActivity() {
       val chat = openChat ?: ""
       openChat = null
       return chat
+    }
+
+    /** The answer arrives in `window.__gsFolder`. */
+    @JavascriptInterface fun pickFolder() = runOnUiThread {
+      try { folderPicker.launch(null) } catch (e: android.content.ActivityNotFoundException) { folderPicked("") }
     }
 
     @JavascriptInterface fun setDarkBars(dark: Boolean) = runOnUiThread {

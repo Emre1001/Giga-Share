@@ -20,35 +20,77 @@ pub fn init(app: &AppHandle) {
     service(app);
 }
 
+/// Calls the static `GigaNotify.{method}(Context, String)` and reads its result with `read`.
+fn call<T>(
+    method: &str,
+    ret: &str,
+    arg: &str,
+    read: impl FnOnce(&mut JNIEnv, jni::objects::JValueOwned) -> jni::errors::Result<T>,
+) -> jni::errors::Result<T> {
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+    // FindClass from a non-Java thread only sees system classes: go through the app's class loader.
+    let loader = env.call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+    let name = env.new_string("io.github.emre1001.gigashare.GigaNotify")?;
+    let class: JClass = env
+        .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+        .l()?
+        .into();
+    let arg = env.new_string(arg)?;
+    let r = env.call_static_method(
+        class,
+        method,
+        format!("(Landroid/content/Context;Ljava/lang/String;){ret}"),
+        &[JValue::Object(&context), JValue::Object(&arg)],
+    );
+    if r.is_err() && env.exception_check()? {
+        env.exception_describe()?;
+        env.exception_clear()?;
+    }
+    read(&mut env, r?)
+}
+
 fn post(cmd: serde_json::Value) {
-    let res = (|| -> jni::errors::Result<()> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
-        let mut env = vm.attach_current_thread()?;
-        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
-        // FindClass from a non-Java thread only sees system classes: go through the app's class loader.
-        let loader = env.call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
-        let name = env.new_string("io.github.emre1001.gigashare.GigaNotify")?;
-        let class: JClass = env
-            .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
-            .l()?
-            .into();
-        let arg = env.new_string(cmd.to_string())?;
-        let r = env.call_static_method(
-            class,
-            "post",
-            "(Landroid/content/Context;Ljava/lang/String;)V",
-            &[JValue::Object(&context), JValue::Object(&arg)],
-        );
-        if r.is_err() && env.exception_check()? {
-            env.exception_describe()?;
-            env.exception_clear()?;
-        }
-        r.map(|_| ())
-    })();
-    if let Err(e) = res {
+    if let Err(e) = call("post", "V", &cmd.to_string(), |_, _| Ok(())) {
         log::warn!("Android notification failed: {e}");
     }
+}
+
+/// Something in a picked folder. `name` is the path inside it; folders are only listed when empty.
+#[derive(serde::Deserialize)]
+pub struct TreeEntry {
+    #[serde(default)]
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub dir: bool,
+    /// -1: unknown.
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mtime: i64,
+}
+
+/// Everything in a folder picked with the system's folder picker.
+pub fn list_tree(uri: &str) -> Result<Vec<TreeEntry>, String> {
+    let json = call("listTree", "Ljava/lang/String;", uri, |env, v| {
+        let s = JString::from(v.l()?);
+        Ok(jstr(env, &s))
+    })
+    .map_err(|e| format!("Cannot read the folder: {e}"))?;
+    serde_json::from_str(&json).map_err(|_| format!("Cannot read the folder: {json}"))
+}
+
+pub fn open_uri(uri: &str) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let fd = call("openFd", "I", uri, |_, v| v.i()).map_err(|e| std::io::Error::other(e.to_string()))?;
+    if fd < 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "cannot be opened"));
+    }
+    // Kotlin detached it: it belongs to us now.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// Starts or stops the foreground service ("keep running in background" setting).

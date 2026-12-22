@@ -74,11 +74,11 @@ fn by_ip(app: &AppHandle, ip: &str) -> Option<Peer> {
     peers.values().find(|e| e.peer.ip == ip).map(|e| e.peer.clone())
 }
 
-pub fn send(app: AppHandle, instance: &str, files: Vec<protocol::LocalFile>) -> Result<String, String> {
+pub fn send(app: AppHandle, instance: &str, what: protocol::Bundle) -> Result<String, String> {
     let state = app.state::<AppState>();
     let peer = state.peers.lock().unwrap().get(instance).map(|e| e.peer.clone()).ok_or("Device went offline")?;
     if let (Some(id), Some(_)) = (&peer.p2p_id, peer.quic_port) {
-        return crate::p2p::send_files(app.clone(), id.clone(), peer.name.clone(), Via::Lan, files);
+        return crate::p2p::send_files(app.clone(), id.clone(), peer.name.clone(), Via::Lan, what);
     }
     if state.settings().lan_encrypted_only {
         return Err(format!("{} runs an old version without encryption. Update it, or allow old versions in the settings.", peer.name));
@@ -93,8 +93,8 @@ pub fn send(app: AppHandle, instance: &str, files: Vec<protocol::LocalFile>) -> 
         let _ = stream.set_nodelay(true);
         let (r, w) = stream.into_split();
         let job = protocol::Job { id: &id2, session: "", peer: &peer.name, via: Via::Lan, secure: false, proto: 3 };
-        protocol::send_started(&app2, &job, &files);
-        protocol::send(&app2, BufReader::with_capacity(BUF, r), BufWriter::with_capacity(BUF, w), &job, &files)
+        protocol::send_started(&app2, &job, &what);
+        protocol::send(&app2, BufReader::with_capacity(BUF, r), BufWriter::with_capacity(BUF, w), &job, &what)
             .await
             .map_err(|f| f.msg)
     };
