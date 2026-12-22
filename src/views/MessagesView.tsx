@@ -1,14 +1,15 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
-  ArrowLeft, ArrowUp, Check, CheckCheck, Clock, Copy, Lock, MessageCircle, MoreVertical, Paperclip, PenLine, Trash2, TriangleAlert,
+  ArrowLeft, ArrowUp, CheckCheck, Clock, Copy, Lock, MessageCircle, MoreVertical, Paperclip, PenLine, Trash2, TriangleAlert,
 } from "lucide-react";
-import { api, dayKey, formatDay, formatTime, isToday, isYesterday, type Friend, type Message, type Peer, type Presence } from "../lib/api";
+import { api, dayKey, formatDay, formatTime, isSecure, isToday, isYesterday, type Friend, type Message, type Peer, type Presence } from "../lib/api";
 import { useBackClose } from "../lib/back";
 import { useT, type T } from "../lib/i18n";
 import { easeIn, easeOut, item, spring, swap, useCompact } from "../lib/motion";
 import { Avatar } from "../components/Avatar";
 import { DialogHead, Modal } from "../components/Modal";
+import { cipher, DrawnCheck } from "../components/Seal";
 
 interface Props {
   messages: Message[];
@@ -49,7 +50,7 @@ export function MessagesView(p: Props) {
 
   const people = [
     ...friends.filter(f => f.link !== "declined").map(f => ({ id: f.id, name: f.display_name })),
-    ...peers.filter(x => x.p2p_id && !friends.some(f => f.id === x.p2p_id)).map(x => ({ id: x.p2p_id!, name: x.name })),
+    ...peers.filter(x => isSecure(x) && !friends.some(f => f.id === x.p2p_id)).map(x => ({ id: x.p2p_id!, name: x.name })),
   ];
 
   const list = (
@@ -72,7 +73,7 @@ export function MessagesView(p: Props) {
             {chats.map((c, i) => (
               <motion.button key={c.id} className={`row chat-row ${chat === c.id ? "on" : ""}`} {...item(i)} layout onClick={() => onChat(c.id)}>
                 {chat === c.id && !compact && <motion.span className="row-bg" layoutId="chat-bg" transition={spring} />}
-                <Avatar id={c.id} name={nameOf(c.id)} online={online(c.id)} />
+                <Shared id={c.id} on={compact}><Avatar id={c.id} name={nameOf(c.id)} online={online(c.id)} /></Shared>
                 <span className="grow">
                   <b className="ellipsis">{nameOf(c.id)}</b>
                   <small className="ellipsis">{c.last.out ? `${t("you")}: ` : ""}{c.last.text}</small>
@@ -137,6 +138,11 @@ export function MessagesView(p: Props) {
   );
 }
 
+/** On phones the avatar of the row travels into the header of the conversation and back. */
+function Shared({ id, on, children }: { id: string; on: boolean; children: ReactNode }) {
+  return <motion.span className="shared" layoutId={on ? `chat-${id}` : undefined} transition={spring}>{children}</motion.span>;
+}
+
 function Thread({ id, name, online, compact, canWrite, messages, presence, onChat, onSend, onFiles, onDelete }:
   Props & { id: string; name: string; online: boolean | null; compact: boolean; canWrite: boolean }) {
   const { t } = useT();
@@ -145,6 +151,7 @@ function Thread({ id, name, online, compact, canWrite, messages, presence, onCha
   const input = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState("");
   const [menu, setMenu] = useState(false);
+  const [sent, setSent] = useState(0);
   const [confirm, setConfirm] = useState(false);
   const [limit, setLimit] = useState(80);
   const all = useMemo(() => messages.filter(m => m.peer === id).sort((a, b) => a.at - b.at), [messages, id]);
@@ -175,6 +182,7 @@ function Thread({ id, name, online, compact, canWrite, messages, presence, onCha
     const v = text.trim();
     if (!v) return;
     setText("");
+    setSent(n => n + 1);
     input.current?.focus();
     if (!(await onSend(id, v))) setText(v);
   };
@@ -185,7 +193,7 @@ function Thread({ id, name, online, compact, canWrite, messages, presence, onCha
       exit={{ opacity: 0, x: compact ? 48 : 0, transition: { duration: 0.18, ease: easeIn } }} transition={{ duration: 0.4, ease: easeOut }}>
       <header className="thread-head">
         {compact && <button className="icon-btn" aria-label={t("back")} onClick={close}><ArrowLeft /></button>}
-        <Avatar id={id} name={name} size={40} online={online} />
+        <Shared id={id} on={compact}><Avatar id={id} name={name} size={44} online={online} /></Shared>
         <div className="grow">
           <b className="ellipsis">{name}</b>
           <small>{t(online === null ? "stChecking" : online ? "stOnline" : "stOffline")}{presence[id]?.online && presence[id].rtt !== null ? ` · ${presence[id].rtt} ms` : ""}</small>
@@ -216,7 +224,12 @@ function Thread({ id, name, online, compact, canWrite, messages, presence, onCha
           onChange={e => setText(e.target.value)}
           onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !touch && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} />
         <motion.button type="submit" className="send-btn" aria-label={t("send")} disabled={!text.trim()}
-          animate={{ scale: text.trim() ? 1 : 0.84, rotate: text.trim() ? 0 : 45 }} transition={spring} whileTap={{ scale: 0.9 }}><ArrowUp /></motion.button>
+          animate={{ scale: text.trim() ? 1 : 0.84, rotate: text.trim() ? 0 : 45 }} transition={spring} whileTap={{ scale: 0.9 }}>
+          {/* The arrow leaves with the message, the next one moves up. */}
+          <AnimatePresence mode="popLayout" initial={false}>
+            <motion.span key={sent} initial={{ y: 26, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: -30, opacity: 0, transition: { duration: 0.24, ease: easeOut } }} transition={spring}><ArrowUp /></motion.span>
+          </AnimatePresence>
+        </motion.button>
       </form>
 
       <Modal open={menu} onClose={() => { setMenu(false); setConfirm(false); }} label={name}>
@@ -252,11 +265,13 @@ const Bubble = memo(function Bubble({ m, joinsPrev, joinsNext, fresh }: { m: Mes
         {m.text.split(LINK).map((part, i) => i % 2
           ? <a key={i} href={part} onClick={e => { e.preventDefault(); api.openLink(part).catch(() => {}); }}>{part}</a>
           : part)}
+        {/* Written: ciphertext runs over it once. Received: the text comes out of the ciphertext. */}
+        {fresh && <span className="cipher" aria-hidden>{cipher(Math.min(900, Math.ceil(m.text.length * 1.1) + 6), m.text.length + 3)}</span>}
       </p>
       <span className="bubble-foot">
         <button aria-label={t("copy")} title={t("copy")} onClick={copy}>
           <AnimatePresence mode="popLayout" initial={false}>
-            <motion.span key={String(copied)} {...swap}>{copied ? <Check /> : <Copy />}</motion.span>
+            <motion.span key={String(copied)} {...swap}>{copied ? <DrawnCheck size={14} /> : <Copy />}</motion.span>
           </AnimatePresence>
         </button>
         <time>{formatTime(m.at)}</time>

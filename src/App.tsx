@@ -3,17 +3,18 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AnimatePresence, motion } from "framer-motion";
-import { AlertCircle, ArrowDownLeft, ArrowUpRight, Check, CheckCircle2, Info, MessageCircle, MessagesSquare, Send, Settings as SettingsIcon, Trash2, Users, X, ArrowUpDown } from "lucide-react";
+import { AlertCircle, Info, MessageCircle, MessagesSquare, Send, Settings as SettingsIcon, Trash2, Users, X, ArrowUpDown } from "lucide-react";
 import {
   api, formatSpeed, setLocale,
   type Bootstrap, type Friend, type FriendRequest, type HotspotInfo, type IncomingRequest, type LanStatus, type Message,
   type P2pStatus, type Peer, type Presence, type Route, type Settings, type StartedTransfer, type Status,
 } from "./lib/api";
 import { explain, I18nProvider, makeT, resolveLang, useT, type Key, type LangSetting } from "./lib/i18n";
-import { fly, item, spring, swap, useCompact, view, type Dir } from "./lib/motion";
+import { answerPause, fly, spring, swap, useCompact, view, type Dir } from "./lib/motion";
 import { store } from "./lib/store";
 import { applyTheme, switchTheme, type Theme } from "./lib/theme";
 import { isRunning, transfers, useActive, useRunningCount } from "./lib/transfers";
+import { pickAndroidFolder } from "./lib/native";
 import { useUpdater } from "./lib/update";
 import { AddFriendDialog, type AddTab } from "./components/AddFriendDialog";
 import { AddHostDialog } from "./components/AddHostDialog";
@@ -21,13 +22,14 @@ import { Avatar } from "./components/Avatar";
 import { HotspotDialog } from "./components/HotspotDialog";
 import { DialogHead, Modal } from "./components/Modal";
 import { Ring } from "./components/Ring";
+import { ArrowMark, DrawnCheck, Seal } from "./components/Seal";
 import { FriendRequestDialog, TransferRequest } from "./components/Requests";
 import { SettingsSheet } from "./components/SettingsSheet";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { ActivityView } from "./views/ActivityView";
 import { FriendsView } from "./views/FriendsView";
 import { MessagesView } from "./views/MessagesView";
-import { SendView, trayCount, type Tray } from "./views/SendView";
+import { SendView } from "./views/SendView";
 
 type View = "send" | "messages" | "friends" | "activity";
 const VIEWS = [
@@ -38,7 +40,6 @@ const VIEWS = [
 ] as const satisfies readonly { id: View; label: Key; icon: unknown }[];
 
 interface Toast { id: number; text: string; kind: "error" | "success" | "info" | "message"; run?: () => void }
-const EMPTY: Tray = { files: [], text: null };
 const uniq = (l: string[]) => [...new Set(l)];
 
 export default function App() {
@@ -56,12 +57,11 @@ export default function App() {
   const [page, setPage] = useState<View>("send");
   const [dir, setDir] = useState(1);
   const [chat, setChat] = useState<string | null>(null);
-  const [tray, setTray] = useState<Tray>(EMPTY);
+  const [tray, setTray] = useState<string[]>([]);
   const [dragging, setDragging] = useState(false);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [showSettings, setShowSettings] = useState(false);
-  const [showText, setShowText] = useState(false);
   const [showHotspot, setShowHotspot] = useState(false);
   const [showHosts, setShowHosts] = useState(false);
   const [adding, setAdding] = useState<AddTab | null>(null);
@@ -139,10 +139,10 @@ export default function App() {
         toast(`${friendName(m.peer) ?? m.name}: ${m.text.slice(0, 140)}`, "message", () => openChat(m.peer));
       }),
       listen<string>("messages_read", e => setMessages(l => l.map(m => (m.peer === e.payload && !m.read ? { ...m, read: true } : m)))),
-      listen<string[]>("cli_send_files", e => { setTray(x => ({ ...x, files: uniq(e.payload) })); go("send"); }),
+      listen<string[]>("cli_send_files", e => { setTray(uniq(e.payload)); go("send"); }),
       listen<IncomingRequest>("transfer_request", e => setRequests(r => [...r.filter(x => x.id !== e.payload.id), e.payload])),
       listen<StartedTransfer>("transfer_started", e => transfers.start(e.payload)),
-      listen<{ id: string; bytes: number; total: number; speed: number; route: Route }>("transfer_progress", e => transfers.progress(e.payload)),
+      listen<{ id: string; bytes: number; total: number; speed: number; route: Route; index: number; file: string }>("transfer_progress", e => transfers.progress(e.payload)),
       listen<{ id: string }>("transfer_state", e => transfers.reconnecting(e.payload.id)),
       listen<{ id: string; status: Status; error: string | null; path: string | null }>("transfer_finished", ({ payload: p }) => {
         const req = live.current.requests.find(r => r.id === p.id);
@@ -174,8 +174,8 @@ export default function App() {
       setDropTarget(null);
       if (e.type !== "drop" || !e.paths.length) return;
       const target = targetAt(e.position);
-      if (target) deliver(target, { files: e.paths, text: null }, null);
-      else { setTray(x => ({ ...x, files: uniq([...x.files, ...e.paths]) })); go("send"); }
+      if (target) deliver(target, e.paths, null);
+      else { setTray(x => uniq([...x, ...e.paths])); go("send"); }
     });
 
     let alive = true;
@@ -188,7 +188,7 @@ export default function App() {
       setP2p(b.p2p);
       setLan(b.lan);
       setMessages(b.messages);
-      if (b.cli_files.length) setTray(x => ({ ...x, files: uniq(b.cli_files) }));
+      if (b.cli_files.length) setTray(uniq(b.cli_files));
       // Requests and transfers that began while no window was open (tray / Android background).
       setRequests(r => [...r, ...b.requests.filter(x => !r.some(y => y.id === x.id))]);
       setFriendReqs(r => [...r, ...b.friend_requests.filter(x => !r.some(y => y.id === x.id))]);
@@ -226,38 +226,33 @@ export default function App() {
 
   // ── Actions ─────────────────────────────────────────────────────────────
   const pickFiles = async (folder = false): Promise<string[]> => {
+    // Android has its own folder picker; the dialog plugin only knows files there.
+    if (folder && window.GigaNative?.pickFolder) return pickAndroidFolder();
     const sel = await openDialog({ multiple: true, directory: folder }).catch(e => { fail(e); return null; });
     return sel ? (Array.isArray(sel) ? sel : [sel]) : [];
   };
 
   /** `from`: element the files fly off from. */
-  const deliver = async (target: string, what: Tray, from: Element | null | undefined) => {
+  const deliver = async (target: string, files: string[], from: Element | null | undefined) => {
     const cut = target.indexOf(":");
     const [kind, id] = [target.slice(0, cut), target.slice(cut + 1)];
     const peer = live.current.peers.find(p => p.id === id);
     fly(from, document.querySelector(`[data-drop="${CSS.escape(target)}"] .tile-ic`));
     try {
       if (kind === "lan" && !peer) throw "Device went offline";
-      const files = [...what.files];
-      if (what.text) {
-        const to = kind === "friend" ? id : peer?.quic_port ? peer.p2p_id : null;
-        // Older versions know no messages: they get the text as a file.
-        if (to) { await api.sendMessage(to, what.text); toast(live.current.t("textSent"), "success", () => openChat(to)); }
-        else files.push(await api.createTextFile(what.text));
-      }
-      setTray(EMPTY);
-      if (files.length) transfers.aim(kind === "lan" ? await api.sendLan(id, files) : await api.sendOnline(id, files), target);
+      setTray([]);
+      transfers.aim(kind === "lan" ? await api.sendLan(id, files) : await api.sendOnline(id, files), target);
     } catch (e) {
-      setTray(what);
+      setTray(files);
       fail(e);
     }
   };
 
   const sendTo = async (target: string) => {
     const from = document.querySelector("[data-tray]");
-    if (trayCount(tray)) return deliver(target, tray, from);
+    if (tray.length) return deliver(target, tray, from);
     const files = await pickFiles();
-    if (files.length) deliver(target, { files, text: null }, from);
+    if (files.length) deliver(target, files, from);
   };
 
   /** Files from a conversation: over the network when they are near, else over the internet. */
@@ -278,12 +273,12 @@ export default function App() {
   };
   const answerTransfer = (r: IncomingRequest, accept: boolean, befriend?: boolean) => {
     api.respond(r.id, accept).catch(fail);
-    setRequests(l => l.filter(x => x.id !== r.id));
+    setTimeout(() => setRequests(l => l.filter(x => x.id !== r.id)), accept ? answerPause() : 0);
     if (befriend && r.peer_id) addFriend(r.peer_id, "");
   };
   const answerFriend = (r: FriendRequest, accept: boolean) => {
     api.respond(r.id, accept).catch(fail);
-    setFriendReqs(l => l.filter(x => x.id !== r.id));
+    setTimeout(() => setFriendReqs(l => l.filter(x => x.id !== r.id)), accept ? answerPause() : 0);
     if (accept) toast(t("nowFriends", { name: r.name }), "success");
   };
   const dropFriend = (f: Friend) => api.removeFriend(f.id).then(() => setFriends(l => l.filter(x => x.id !== f.id)));
@@ -297,8 +292,8 @@ export default function App() {
   const content: Record<View, () => ReactNode> = {
     send: () => (
       <SendView tray={tray} onTray={setTray} peers={peers} friends={friends} presence={presence} lan={lan} isDesktop={isDesktop} hotspot={!!hotspot}
-        dropTarget={dropTarget} dragging={dragging} onSend={sendTo} onText={() => setShowText(true)}
-        onPickFiles={async folder => { const f = await pickFiles(folder); if (f.length) setTray(x => ({ ...x, files: uniq([...x.files, ...f]) })); }}
+        dropTarget={dropTarget} dragging={dragging} onSend={sendTo}
+        onPickFiles={async folder => { const f = await pickFiles(folder); if (f.length) setTray(x => uniq([...x, ...f])); }}
         onAddFriend={p => addFriend(p.p2p_id!, p.name)} onScan={() => api.scanNow().catch(fail)} onHotspot={() => setShowHotspot(true)}
         onAddHost={() => setShowHosts(true)} onFriends={() => setAdding(fresh.length ? "nearby" : "code")} />
     ),
@@ -367,7 +362,7 @@ export default function App() {
               <motion.div key={x.id} className={`toast ${x.kind}`} layout initial={{ opacity: 0, y: 40, scale: 0.85 }} animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.85, transition: { duration: 0.16 } }} transition={spring}
                 drag="x" dragSnapToOrigin onDragEnd={(_, i) => { if (Math.abs(i.offset.x) > 90) setToasts(l => l.filter(y => y.id !== x.id)); }}>
-                {x.kind === "error" ? <AlertCircle /> : x.kind === "success" ? <CheckCircle2 /> : x.kind === "message" ? <MessageCircle /> : <Info />}
+                {x.kind === "error" ? <AlertCircle /> : x.kind === "success" ? <DrawnCheck circle size={20} /> : x.kind === "message" ? <MessageCircle /> : <Info />}
                 {x.run
                   ? <button className="toast-txt" onClick={() => { x.run!(); setToasts(l => l.filter(y => y.id !== x.id)); }}>{x.text}</button>
                   : <p className="toast-txt">{x.text}</p>}
@@ -379,7 +374,6 @@ export default function App() {
 
         <TransferRequest req={requests[0]} more={requests.length - 1} onAnswer={answerTransfer} />
         <FriendRequestDialog req={requests.length ? undefined : friendReqs[0]} onAnswer={answerFriend} />
-        <TextDialog open={showText} initial={tray.text ?? ""} onClose={() => setShowText(false)} onDone={text => { setTray(x => ({ ...x, text })); setShowText(false); }} />
 
         <Modal open={!!removing} onClose={() => setRemoving(null)} label={t("remove")}>
           {removing && (
@@ -429,7 +423,7 @@ function Dock({ onOpen }: { onOpen: () => void }) {
           <span className="dock-ic">
             <Ring percent={pct} />
             <AnimatePresence mode="popLayout" initial={false}>
-              <motion.span key={run.length ? last.direction : "done"} {...swap}>{!run.length ? <Check /> : last.direction === "send" ? <ArrowUpRight /> : <ArrowDownLeft />}</motion.span>
+              <motion.span key={String(last.secure !== false)} {...swap}>{last.secure !== false ? <Seal size={24} state={!run.length ? "done" : speed > 0 ? "closed" : "open"} /> : <ArrowMark direction={last.direction} state={run.length ? "run" : "done"} />}</motion.span>
             </AnimatePresence>
           </span>
           <span className="grow">
@@ -439,22 +433,5 @@ function Dock({ onOpen }: { onOpen: () => void }) {
         </motion.button>
       )}
     </AnimatePresence>
-  );
-}
-
-function TextDialog({ open, initial, onClose, onDone }: { open: boolean; initial: string; onClose: () => void; onDone: (text: string) => void }) {
-  const { t } = useT();
-  const [text, setText] = useState("");
-  useEffect(() => { if (open) setText(initial); }, [open]);
-  const done = () => text.trim() && onDone(text.trim());
-  return (
-    <Modal open={open} onClose={onClose} label={t("text")}>
-      <DialogHead title={t("sendText")} sub={t("sendTextSub")} onClose={onClose} />
-      <textarea className="input" rows={6} autoFocus value={text} placeholder={t("typeOrPaste")} aria-label={t("text")} maxLength={8000}
-        onChange={e => setText(e.target.value)} onKeyDown={e => e.key === "Enter" && (e.ctrlKey || e.metaKey) && done()} />
-      <motion.div className="btn-row end" {...item(1)}>
-        <button className="btn btn-primary" disabled={!text.trim()} onClick={done}>{t("chooseRecipient")}</button>
-      </motion.div>
-    </Modal>
   );
 }

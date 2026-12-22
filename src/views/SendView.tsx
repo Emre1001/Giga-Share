@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
-  FilePlus2, FolderPlus, MessageSquareText, X, FileText, Folder, Check, RefreshCw, Zap, Lock, LockOpen, ShieldAlert,
-  WifiOff, Network, Upload, UserPlus, Radar, Type,
+  FilePlus2, FolderPlus, X, FileText, Folder, RefreshCw, Zap, Lock, LockOpen, ShieldAlert,
+  WifiOff, Network, Upload, UserPlus, Radar,
 } from "lucide-react";
-import { baseName, isSecure, type Friend, type LanStatus, type Peer, type Presence } from "../lib/api";
+import { api, baseName, formatBytes, isSecure, type Friend, type LanStatus, type PathInfo, type Peer, type Presence } from "../lib/api";
 import { useT } from "../lib/i18n";
 import { easeOut, item, spring, swap } from "../lib/motion";
 import { useNativeStatus } from "../lib/native";
@@ -12,16 +12,15 @@ import { useTargetProgress } from "../lib/transfers";
 import { Avatar } from "../components/Avatar";
 import { OsIcon } from "../components/OsIcon";
 import { Ring } from "../components/Ring";
+import { Roll } from "../components/Roll";
+import { DrawnCheck, Seal } from "../components/Seal";
 import { Sonar } from "../components/Sonar";
 
-export interface Tray { files: string[]; text: string | null }
-export const trayCount = (t: Tray) => t.files.length + (t.text ? 1 : 0);
-
 interface Props {
-  tray: Tray;
-  onTray: (t: Tray) => void;
+  /** Paths that are ready to be sent. */
+  tray: string[];
+  onTray: (t: string[]) => void;
   onPickFiles: (folder: boolean) => void;
-  onText: () => void;
   peers: Peer[];
   friends: Friend[];
   presence: Record<string, Presence>;
@@ -41,7 +40,7 @@ interface Props {
 export function SendView(p: Props) {
   const { t } = useT();
   const { peers, friends, presence, tray } = p;
-  const count = trayCount(tray);
+  const count = tray.length;
   const nearbyIds = new Set(peers.map(x => x.p2p_id));
   const away = friends
     .filter(f => !nearbyIds.has(f.id) && f.link !== "declined")
@@ -54,9 +53,7 @@ export function SendView(p: Props) {
       <section className="block" aria-labelledby="h-near">
         <div className="block-head">
           <h2 id="h-near">{t("nearby")}</h2>
-          <AnimatePresence mode="popLayout" initial={false}>
-            <motion.span key={peers.length} className="count" {...swap}>{peers.length}</motion.span>
-          </AnimatePresence>
+          <span className="count"><Roll value={peers.length} /></span>
           <span className="grow" />
           <ScanButton onScan={p.onScan} />
           <button className={`btn btn-soft btn-sm ${p.hotspot ? "live" : ""}`} onClick={p.onHotspot} title={t("directLink")} aria-label={t("directLink")}><Zap /><span className="label-wide">{t("directLink")}</span></button>
@@ -99,9 +96,24 @@ export function SendView(p: Props) {
   );
 }
 
-function Composer({ tray, onTray, onPickFiles, onText, isDesktop, dragging, count }: Props & { count: number }) {
+/** Name, kind and size of the selected paths; what is not known yet is missing. */
+function usePathInfo(files: string[]) {
+  const [info, setInfo] = useState<Record<string, PathInfo | null>>({});
+  useEffect(() => {
+    const ask = files.filter(f => !(f in info));
+    if (!ask.length) return;
+    let alive = true;
+    // One by one: a huge folder must not hold back the others.
+    ask.forEach(f => api.describePaths([f]).then(r => { if (alive) setInfo(o => ({ ...o, [f]: r?.[0] ?? null })); }, () => {}));
+    return () => { alive = false; };
+  }, [files]);
+  return info;
+}
+
+function Composer({ tray, onTray, onPickFiles, isDesktop, dragging, count }: Props & { count: number }) {
   const { t } = useT();
   const MAX = 6;
+  const info = usePathInfo(tray);
   return (
     <motion.section className={`composer ${count ? "armed" : ""} ${dragging ? "drag" : ""}`} data-tray layout transition={spring} aria-label={t("chooseWhat")}>
       <motion.div className="composer-head" layout="position">
@@ -113,7 +125,7 @@ function Composer({ tray, onTray, onPickFiles, onText, isDesktop, dragging, coun
           </motion.h1>
         </AnimatePresence>
         {count > 0 && (
-          <motion.button className="btn btn-quiet btn-sm" onClick={() => onTray({ files: [], text: null })} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>{t("discard")}</motion.button>
+          <motion.button className="btn btn-quiet btn-sm" onClick={() => onTray([])} initial={{ opacity: 0 }} animate={{ opacity: 1 }}>{t("discard")}</motion.button>
         )}
       </motion.div>
 
@@ -121,15 +133,14 @@ function Composer({ tray, onTray, onPickFiles, onText, isDesktop, dragging, coun
         {count > 0 && (
           <motion.ul key="chips" className="chips" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, scale: 0.9, transition: { duration: 0.16 } }}>
             <AnimatePresence mode="popLayout">
-              {tray.text && (
-                <Chip key="text" icon={<Type />} label={tray.text} onRemove={() => onTray({ ...tray, text: null })} i={0} />
-              )}
-              {tray.files.slice(0, MAX).map((f, i) => {
-                const name = baseName(f) || t("fileN", { n: i + 1 });
-                return <Chip key={f} i={i} label={name} icon={/\.[^./\\]+$/.test(name) || f.startsWith("content://") ? <FileText /> : <Folder />}
-                  onRemove={() => onTray({ ...tray, files: tray.files.filter(x => x !== f) })} />;
+              {tray.slice(0, MAX).map((f, i) => {
+                const x = info[f];
+                const name = x?.name || baseName(f) || t("fileN", { n: i + 1 });
+                return <Chip key={f} i={i} label={name} icon={x?.folder || f.includes("/tree/") ? <Folder /> : <FileText />}
+                  sub={x?.folder ? (x.files ? `${t("filesN", { n: x.files })} · ${formatBytes(x.size)}` : t("emptyFolder")) : undefined}
+                  onRemove={() => onTray(tray.filter(x => x !== f))} />;
               })}
-              {tray.files.length > MAX && <motion.li key="more" className="chip more" layout {...item(MAX)}>{t("moreN", { n: tray.files.length - MAX })}</motion.li>}
+              {tray.length > MAX && <motion.li key="more" className="chip more" layout {...item(MAX)}>{t("moreN", { n: tray.length - MAX })}</motion.li>}
             </AnimatePresence>
           </motion.ul>
         )}
@@ -138,8 +149,7 @@ function Composer({ tray, onTray, onPickFiles, onText, isDesktop, dragging, coun
       <motion.div className={`actions ${count ? "small" : ""}`} layout transition={spring}>
         {([
           ["files", FilePlus2, count ? "addFiles" : "files", () => onPickFiles(false)],
-          ...(isDesktop ? [["folder", FolderPlus, "folder", () => onPickFiles(true)] as const] : []),
-          ["text", MessageSquareText, "text", onText],
+          ...(isDesktop || window.GigaNative?.pickFolder ? [["folder", FolderPlus, "folder", () => onPickFiles(true)] as const] : []),
         ] as const).map(([k, Icon, label, run]) => (
           <motion.button key={k} layout className="action" onClick={run} transition={spring} whileTap={{ scale: 0.95 }}>
             <motion.span className="action-ic" layout="position"><Icon /></motion.span>
@@ -152,11 +162,11 @@ function Composer({ tray, onTray, onPickFiles, onText, isDesktop, dragging, coun
   );
 }
 
-function Chip({ icon, label, onRemove, i }: { icon: React.ReactNode; label: string; onRemove: () => void; i: number }) {
+function Chip({ icon, label, sub, onRemove, i }: { icon: React.ReactNode; label: string; sub?: string; onRemove: () => void; i: number }) {
   const { t } = useT();
   return (
     <motion.li className="chip" layout {...item(i)} title={label}>
-      {icon}<span className="ellipsis">{label}</span>
+      {icon}<span className="chip-txt"><span className="ellipsis">{label}</span>{sub && <small>{sub}</small>}</span>
       <button aria-label={t("removeItem", { name: label.slice(0, 40) })} onClick={onRemove}><X /></button>
     </motion.li>
   );
@@ -172,9 +182,10 @@ function ScanButton({ onScan }: { onScan: () => void }) {
   );
 }
 
-function TileIcon({ target, over, children }: { target: string; over: boolean; children: React.ReactNode }) {
+function TileIcon({ target, over, secure = true, children }: { target: string; over: boolean; secure?: boolean; children: React.ReactNode }) {
   const pct = useTargetProgress(target);
-  const state = over ? "over" : pct === 101 ? "done" : "idle";
+  // One lock for the whole way, so that it can turn into the check.
+  const state = over ? "over" : pct === null ? "idle" : secure ? "seal" : pct === 101 ? "done" : "idle";
   return (
     <span className="tile-ic">
       <AnimatePresence>
@@ -182,7 +193,7 @@ function TileIcon({ target, over, children }: { target: string; over: boolean; c
       </AnimatePresence>
       <AnimatePresence mode="popLayout" initial={false}>
         <motion.span key={state} className={`tile-glyph ${state}`} {...swap}>
-          {state === "over" ? <Upload /> : state === "done" ? <Check /> : children}
+          {state === "over" ? <Upload /> : state === "seal" ? <Seal size={34} state={pct === 101 ? "done" : pct ? "closed" : "open"} /> : state === "done" ? <DrawnCheck size={26} /> : children}
         </motion.span>
       </AnimatePresence>
     </span>
@@ -207,7 +218,7 @@ function DeviceTile({ peer, i, armed, over, friend, onSend, onAddFriend }: {
   return (
     <motion.div className={`tile ${armed ? "armed" : ""} ${over ? "over" : ""}`} data-drop={target} {...tileMotion(i, over)}>
       <button className="tile-main" onClick={() => onSend(target)} aria-label={t("sendTo", { name: peer.name })}>
-        <TileIcon target={target} over={over}><OsIcon os={peer.os_type} type={peer.device_type} size={28} /></TileIcon>
+        <TileIcon target={target} over={over} secure={secure}><OsIcon os={peer.os_type} type={peer.device_type} size={28} /></TileIcon>
         <b>{peer.name}</b>
         <small className={secure ? "" : "warn"} title={peer.ip}>{secure ? <Lock /> : <LockOpen />}{t(secure ? "encrypted" : "notEncrypted")}</small>
       </button>

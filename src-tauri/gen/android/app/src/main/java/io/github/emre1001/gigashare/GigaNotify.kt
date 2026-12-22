@@ -10,10 +10,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.webkit.MimeTypeMap
 import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
@@ -23,11 +26,13 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Notifications driven from Rust (`src-tauri/src/android.rs`): requests with Accept / Decline, messages with
  *  inline reply, transfer progress, results, and the background service.
- *  Only Rust calls `post`, by name: proguard-rules.pro keeps this class, otherwise release builds drop it. */
+ *  Also reads folders picked with the system's folder picker (`listTree`, `openFd`).
+ *  Only Rust calls these, by name: proguard-rules.pro keeps this class, otherwise release builds drop it. */
 @Keep
 object GigaNotify {
   private const val CH_REQUESTS = "requests"
@@ -131,6 +136,54 @@ object GigaNotify {
         NotificationManagerCompat.from(ctx).cancel(nid)
       }
     }
+  }
+
+  /** Everything below a picked folder as JSON: `{uri, name, size, mtime}` per file (size -1: unknown) and
+   *  `{name, dir}` per empty folder. Anything that is not a JSON list is an error message. */
+  @Keep
+  @JvmStatic
+  fun listTree(context: Context, tree: String): String = try {
+    val root = Uri.parse(tree.substringBefore('#'))
+    val out = JSONArray()
+    val open = ArrayDeque<Pair<String, String>>()
+    open.addLast(DocumentsContract.getTreeDocumentId(root) to "")
+    val cols = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+      Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS)
+    while (open.isNotEmpty()) {
+      val (id, path) = open.removeLast()
+      var any = false
+      val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, id)
+      val cursor = context.contentResolver.query(children, cols, null, null, null)
+        ?: throw java.io.IOException(path.ifEmpty { "no access" })
+      cursor.use { c ->
+        while (c.moveToNext()) {
+          val child = c.getString(0)
+          val name = path + (c.getString(1) ?: child).replace('/', '_')
+          if (c.getString(2) == Document.MIME_TYPE_DIR) {
+            open.addLast(child to "$name/")
+          } else {
+            // Virtual documents (Google Docs) have no content of their own that could be sent.
+            if (c.getInt(5) and Document.FLAG_VIRTUAL_DOCUMENT != 0) continue
+            out.put(JSONObject().put("uri", DocumentsContract.buildDocumentUriUsingTree(root, child).toString())
+              .put("name", name).put("size", if (c.isNull(3)) -1L else c.getLong(3)).put("mtime", c.getLong(4)))
+          }
+          any = true
+        }
+      }
+      if (!any) out.put(JSONObject().put("name", path.removeSuffix("/")).put("dir", true))
+    }
+    out.toString()
+  } catch (e: Exception) {
+    e.message ?: e.toString()
+  }
+
+  /** A file descriptor that belongs to the caller, or -1. */
+  @Keep
+  @JvmStatic
+  fun openFd(context: Context, uri: String): Int = try {
+    context.contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.detachFd() ?: -1
+  } catch (e: Exception) {
+    -1
   }
 
   private fun showChat(ctx: Context, peer: String, alert: Boolean) {

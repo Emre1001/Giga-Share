@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{BufReader, BufWriter};
 
 use crate::friends::{encode_code, Friend, Link as FriendLink};
-use crate::protocol::{self, clean_text, LocalFile, Source, Via};
+use crate::protocol::{self, clean_text, Bundle, Source, Via};
 use crate::state::AppState;
 
 const ALPN: &[u8] = b"giga-share/4";
@@ -214,14 +214,14 @@ pub async fn dial(app: &AppHandle, id_hex: &str, alpn: &[u8], older: &[&[u8]], t
 }
 
 /// Sends files to a friend or nearby device, reconnecting and resuming when the network drops.
-pub fn send_files(app: AppHandle, id_hex: String, peer: String, via: Via, files: Vec<LocalFile>) -> Result<String, String> {
+pub fn send_files(app: AppHandle, id_hex: String, peer: String, via: Via, what: Bundle) -> Result<String, String> {
     endpoint(&app)?;
     let id = uuid::Uuid::new_v4().to_string();
     let (app2, id2) = (app.clone(), id.clone());
     let fut = async move {
         let session = uuid::Uuid::new_v4().simple().to_string();
         let mut job = protocol::Job { id: &id2, session: &session, peer: &peer, via, secure: true, proto: 4 };
-        protocol::send_started(&app2, &job, &files);
+        protocol::send_started(&app2, &job, &what);
         let mut failures = 0u32;
         loop {
             let err = match dial(&app2, &id_hex, ALPN, &[ALPN_OLD], Duration::from_secs(25)).await {
@@ -234,7 +234,7 @@ pub fn send_files(app: AppHandle, id_hex: String, peer: String, via: Via, files:
                     let res = match conn.open_bi().await {
                         Ok((send, recv)) => {
                             let (r, w) = (BufReader::with_capacity(BUF, recv), BufWriter::with_capacity(BUF, send));
-                            protocol::send_linked(&app2, r, w, &job, &files, Some(&link)).await
+                            protocol::send_linked(&app2, r, w, &job, &what, Some(&link)).await
                         }
                         Err(e) => Err(protocol::Fail { msg: e.to_string(), retry: true }),
                     };
@@ -276,11 +276,11 @@ pub fn send_files(app: AppHandle, id_hex: String, peer: String, via: Via, files:
     Ok(id)
 }
 
-pub fn send_to_friend(app: AppHandle, friend_id: &str, files: Vec<LocalFile>) -> Result<String, String> {
+pub fn send_to_friend(app: AppHandle, friend_id: &str, what: Bundle) -> Result<String, String> {
     let state = app.state::<AppState>();
     let f = state.friend(friend_id).ok_or("Unknown friend")?;
     let via = if state.nearby(friend_id).is_some() { Via::Lan } else { Via::Online };
-    send_files(app.clone(), f.id, f.display_name, via, files)
+    send_files(app.clone(), f.id, f.display_name, via, what)
 }
 
 // ── Friend requests ─────────────────────────────────────────────────────────

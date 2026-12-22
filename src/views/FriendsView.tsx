@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Check, Copy, MessageCircle, Pencil, QrCode, RotateCw, Search, Send, Share2, Trash2, UserPlus, Upload, ChevronRight } from "lucide-react";
+import { Copy, MessageCircle, Pencil, QrCode, RotateCw, Search, Send, Share2, Trash2, UserPlus, Upload, ChevronRight } from "lucide-react";
 import type { Friend, P2pStatus, Peer, Presence } from "../lib/api";
 import { useT, type T } from "../lib/i18n";
 import { item, spring, swap } from "../lib/motion";
 import { Avatar } from "../components/Avatar";
 import { DialogHead, Modal } from "../components/Modal";
+import { DrawnCheck } from "../components/Seal";
 import type { AddTab } from "../components/AddFriendDialog";
 
 interface Props {
@@ -68,7 +69,7 @@ export function FriendsView(p: Props) {
         <div className="code-box">
           <span className="mono ellipsis" title={p2p.friend_code ?? ""}>{p2p.friend_code ?? "GIGA-····"}</span>
           <button className="btn btn-primary btn-sm" onClick={copy} disabled={!p2p.friend_code}>
-            <AnimatePresence mode="popLayout" initial={false}><motion.span key={String(copied)} className="ic-swap" {...swap}>{copied ? <Check /> : <Copy />}</motion.span></AnimatePresence>
+            <AnimatePresence mode="popLayout" initial={false}><motion.span key={String(copied)} className="ic-swap" {...swap}>{copied ? <DrawnCheck size={16} /> : <Copy />}</motion.span></AnimatePresence>
             {t(copied ? "copied" : "copyCode")}
           </button>
           <button className="icon-btn" title={t("showQr")} aria-label={t("showQr")} onClick={() => p.onAdd("qr")} disabled={!p2p.friend_code}><QrCode /></button>

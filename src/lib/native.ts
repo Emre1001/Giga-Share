@@ -17,3 +17,10 @@ export function useNativeStatus() {
   }, []);
   return s;
 }
+
+/** The system's folder picker on Android. Nothing chosen gives an empty list. */
+export const pickAndroidFolder = () => new Promise<string[]>(done => {
+  window.__gsFolder?.("");
+  window.__gsFolder = uri => { window.__gsFolder = undefined; done(uri ? [uri] : []); };
+  window.GigaNative!.pickFolder!();
+});

@@ -28,18 +28,17 @@ export const transfers = {
     // A transfer that failed earlier continues under its old id.
     if (history.some(h => h.id === p.id)) saveHistory(history.filter(h => h.id !== p.id));
     map.set(p.id, {
-      id: p.id, direction: p.direction, peer: p.peer, via: p.via, secure: p.secure, name: p.file_name, count: p.file_count,
-      total: p.total, bytes: old?.bytes ?? 0, speed: 0, samples: old?.samples ?? [],
+      id: p.id, direction: p.direction, peer: p.peer, via: p.via, secure: p.secure, name: p.file_name, count: p.file_count, folder: p.folder,
+      total: p.total, bytes: old?.bytes ?? 0, speed: 0,
       status: p.direction === "send" ? "waiting" : "active", at: old?.at ?? Date.now(),
     });
     changed();
   },
-  progress(p: { id: string; bytes: number; total: number; speed: number; route: Route }) {
+  progress(p: { id: string; bytes: number; total: number; speed: number; route: Route; index: number; file: string }) {
     const t = map.get(p.id);
     if (!t) return;
     map.set(p.id, {
-      ...t, status: "active", bytes: p.bytes, total: p.total, speed: p.speed, route: p.route ?? t.route,
-      samples: p.speed > 0 ? [...t.samples.slice(-39), p.speed] : t.samples,
+      ...t, status: "active", bytes: p.bytes, total: p.total, speed: p.speed, route: p.route ?? t.route, index: p.index, file: p.file,
     });
     changed();
   },
@@ -52,7 +51,7 @@ export const transfers = {
   finish(p: { id: string; status: Status; error: string | null; path: string | null }): Transfer | undefined {
     const t = map.get(p.id);
     if (!t) return;
-    const done: Transfer = { ...t, status: p.status, error: p.error ?? undefined, path: p.path ?? undefined, at: Date.now(), samples: [] };
+    const done: Transfer = { ...t, status: p.status, error: p.error ?? undefined, path: p.path ?? undefined, at: Date.now() };
     map.set(p.id, done);
     saveHistory([done, ...history.filter(h => h.id !== p.id)]);
     changed();
