@@ -1,5 +1,6 @@
 package io.github.emre1001.gigashare
 
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,36 +9,69 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaScannerConnection
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.webkit.MimeTypeMap
+import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import org.json.JSONObject
 
-/** Notifications driven from Rust (`src-tauri/src/android.rs`): requests with Accept / Decline,
- *  transfer progress, results, and the background service. */
+/** Notifications driven from Rust (`src-tauri/src/android.rs`): requests with Accept / Decline, messages with
+ *  inline reply, transfer progress, results, and the background service.
+ *  Only Rust calls `post`, by name: proguard-rules.pro keeps this class, otherwise release builds drop it. */
+@Keep
 object GigaNotify {
   private const val CH_REQUESTS = "requests"
+  private const val CH_MESSAGES = "messages"
   private const val CH_TRANSFERS = "transfers"
+  private const val CH_RESULTS = "results"
   const val CH_BACKGROUND = "background"
   const val SERVICE_NOTIFICATION = 1
+  private const val PAUSED_NOTIFICATION = 2
+  const val KEY_REPLY = "reply"
 
   @JvmStatic external fun nativeRespond(id: String, accept: Boolean)
   @JvmStatic external fun nativeCancel(id: String)
   @JvmStatic external fun nativeEnsureWindow()
+  @JvmStatic external fun nativeReply(peer: String, text: String)
+  @JvmStatic external fun nativeMarkRead(peer: String)
+  @JvmStatic external fun nativeStopBackground()
+  @JvmStatic external fun nativeRescan()
+
+  /** The Rust side runs in this process. False when the system restarted us without the app. */
+  @Volatile var alive = false
+    private set
+  /** The app is on screen: it shows requests and messages itself. */
+  @Volatile var inFront = false
 
   // Transfers keep the CPU and Wi-Fi awake while the screen is off.
   private val running = mutableSetOf<String>()
   private var wake: PowerManager.WakeLock? = null
   private var wifi: WifiManager.WifiLock? = null
 
+  private class Line(val text: String, val at: Long, val mine: Boolean)
+  /** Unread lines per chat, for the conversation shown in the notification. */
+  private val chats = mutableMapOf<String, MutableList<Line>>()
+  /** Last message command per chat, to show it again with our reply added. */
+  private val chatInfo = mutableMapOf<String, JSONObject>()
+
   fun notifId(id: String) = id.hashCode() or 0x10000
 
+  private fun prefs(ctx: Context) = ctx.getSharedPreferences("background", Context.MODE_PRIVATE)
+
+  @Keep
   @JvmStatic
   fun post(context: Context, json: String) {
+    alive = true
     val ctx = context.applicationContext
     val o = JSONObject(json)
     channels(ctx)
@@ -45,17 +79,28 @@ object GigaNotify {
     val nid = notifId(id)
     when (o.getString("kind")) {
       "service" -> {
+        val on = o.getBoolean("on")
+        prefs(ctx).edit().putBoolean("on", on)
+          .putString("title", o.optString("pausedTitle")).putString("text", o.optString("pausedText")).apply()
+        NotificationManagerCompat.from(ctx).cancel(PAUSED_NOTIFICATION)
         val i = Intent(ctx, GigaService::class.java)
-          .putExtra("title", o.optString("title")).putExtra("text", o.optString("text"))
-        if (o.getBoolean("on")) ContextCompat.startForegroundService(ctx, i) else ctx.stopService(i)
+          .putExtra("title", o.optString("title")).putExtra("text", o.optString("text")).putExtra("stop", o.optString("stop"))
+        if (on) ContextCompat.startForegroundService(ctx, i) else ctx.stopService(i)
       }
       "request" -> show(ctx, nid, builder(ctx, CH_REQUESTS, o)
         .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+        .setSilent(inFront)
         .setOngoing(true)
         .setTimeoutAfter(120_000)
         .addAction(0, o.optString("decline"), action(ctx, "decline", id))
         .addAction(0, o.optString("accept"), action(ctx, "accept", id)))
+      "message" -> if (!inFront) synchronized(chats) {
+        val peer = o.getString("peer")
+        chatInfo[peer] = o
+        chats.getOrPut(peer) { mutableListOf() }.add(Line(o.optString("text"), System.currentTimeMillis(), false))
+        showChat(ctx, peer, true)
+      }
       "progress" -> {
         val p = o.optInt("percent", -1)
         hold(ctx, id, true)
@@ -63,18 +108,91 @@ object GigaNotify {
           .setOngoing(true)
           .setOnlyAlertOnce(true)
           .setSilent(true)
+          .setCategory(NotificationCompat.CATEGORY_PROGRESS)
           .setProgress(100, maxOf(p, 0), p < 0)
           .setSubText(if (p >= 0) "$p %" else null)
           .addAction(0, o.optString("cancel"), action(ctx, "cancel", id)))
       }
       "done" -> {
         hold(ctx, id, false)
-        show(ctx, nid, builder(ctx, CH_TRANSFERS, o).setAutoCancel(true))
+        val b = builder(ctx, CH_RESULTS, o).setAutoCancel(true).setSilent(inFront).setGroup("results")
+        val path = if (o.isNull("path")) null else o.optString("path")
+        if (!path.isNullOrEmpty()) {
+          scan(ctx, File(path))
+          val open = PendingIntent.getActivity(ctx, nid, openIntent(ctx, File(path)), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+          b.setContentIntent(open).addAction(0, o.optString("open"), open)
+        }
+        show(ctx, nid, b)
       }
+      "open" -> ctx.startActivity(openIntent(ctx, File(o.getString("path"))))
       "clear" -> {
         hold(ctx, id, false)
+        if (id.startsWith("chat:")) synchronized(chats) { chats.remove(id.removePrefix("chat:")) }
         NotificationManagerCompat.from(ctx).cancel(nid)
       }
+    }
+  }
+
+  private fun showChat(ctx: Context, peer: String, alert: Boolean) {
+    val o = chatInfo[peer] ?: return
+    val lines = chats[peer] ?: return
+    val them = Person.Builder().setName(o.optString("title")).setKey(peer).build()
+    val style = NotificationCompat.MessagingStyle(Person.Builder().setName(o.optString("you").ifEmpty { "…" }).build())
+    lines.takeLast(8).forEach { style.addMessage(it.text, it.at, if (it.mine) null else them) }
+    val nid = notifId("chat:$peer")
+    val input = RemoteInput.Builder(KEY_REPLY).setLabel(o.optString("reply")).build()
+    // The system writes the typed text into this intent, so it has to be mutable.
+    val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+    val replyIntent = Intent(ctx, GigaActionReceiver::class.java).setAction("reply").putExtra("id", peer)
+    val reply = NotificationCompat.Action.Builder(0, o.optString("reply"),
+      PendingIntent.getBroadcast(ctx, nid, replyIntent, mutable or PendingIntent.FLAG_UPDATE_CURRENT))
+      .addRemoteInput(input).setAllowGeneratedReplies(true)
+      .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY).setShowsUserInterface(false).build()
+    val read = NotificationCompat.Action.Builder(0, o.optString("markRead"), action(ctx, "read", peer))
+      .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ).setShowsUserInterface(false).build()
+    show(ctx, nid, builder(ctx, CH_MESSAGES, o)
+      .setStyle(style)
+      .setContentIntent(openApp(ctx, peer))
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      // Content stays hidden on a locked screen when the user hides sensitive notifications.
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setAutoCancel(true)
+      .setSilent(!alert)
+      .addAction(reply)
+      .addAction(read))
+  }
+
+  /** Shows our own answer in the conversation; without this the reply field keeps spinning. */
+  fun replied(ctx: Context, peer: String, text: String) = synchronized(chats) {
+    chats.getOrPut(peer) { mutableListOf() }.add(Line(text, System.currentTimeMillis(), true))
+    showChat(ctx, peer, false)
+  }
+
+  /** The process is back without the app behind it (system restart, reboot): receiving needs one tap. */
+  fun showPaused(ctx: Context) {
+    val p = prefs(ctx)
+    if (!p.getBoolean("on", false)) return
+    channels(ctx)
+    val o = JSONObject().put("title", p.getString("title", "Giga-Share")).put("text", p.getString("text", ""))
+    show(ctx, PAUSED_NOTIFICATION, builder(ctx, CH_RESULTS, o).setAutoCancel(true).setSilent(true))
+  }
+
+  /** Received files appear in the gallery and file pickers right away. */
+  private fun scan(ctx: Context, f: File) {
+    val files = if (f.isDirectory) f.walkTopDown().filter { it.isFile }.take(500).map { it.path }.toList() else listOf(f.path)
+    if (files.isNotEmpty()) MediaScannerConnection.scanFile(ctx, files.toTypedArray(), null, null)
+  }
+
+  private fun openIntent(ctx: Context, f: File): Intent {
+    if (f.isDirectory) return Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
+    return try {
+      val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+      val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      Intent.createChooser(view, f.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (e: IllegalArgumentException) { // e.g. on an SD card, outside the provider's paths
+      Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
   }
 
@@ -94,13 +212,15 @@ object GigaNotify {
       .setStyle(NotificationCompat.BigTextStyle().bigText(o.optString("text")))
       .setContentIntent(openApp(ctx))
 
-  fun openApp(ctx: Context): PendingIntent {
+  /** `chat`: P2P id of the conversation to show. */
+  fun openApp(ctx: Context, chat: String? = null): PendingIntent {
     val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)!!
       .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-    return PendingIntent.getActivity(ctx, 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    if (chat != null) launch.putExtra("chat", chat)
+    return PendingIntent.getActivity(ctx, chat?.hashCode() ?: 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
   }
 
-  private fun action(ctx: Context, act: String, id: String): PendingIntent {
+  fun action(ctx: Context, act: String, id: String): PendingIntent {
     val i = Intent(ctx, GigaActionReceiver::class.java).setAction(act).putExtra("id", id)
     return PendingIntent.getBroadcast(ctx, (act + id).hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
   }
@@ -111,8 +231,9 @@ object GigaNotify {
     if (running.isNotEmpty() && wake == null) {
       wake = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "giga-share:transfer").apply { acquire(6 * 3600_000L) }
+      // Not LOW_LATENCY: that one only counts while the screen is on.
       @Suppress("DEPRECATION")
-      val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+      val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
       wifi = (ctx.getSystemService(Context.WIFI_SERVICE) as WifiManager)
         .createWifiLock(mode, "giga-share:transfer").apply { acquire() }
     } else if (running.isEmpty()) {
@@ -127,30 +248,55 @@ object GigaNotify {
     if (channelsMade || Build.VERSION.SDK_INT < 26) return
     val nm = ctx.getSystemService(NotificationManager::class.java)
     nm.createNotificationChannel(NotificationChannel(CH_REQUESTS, ctx.getString(R.string.ch_requests), NotificationManager.IMPORTANCE_HIGH))
+    nm.createNotificationChannel(NotificationChannel(CH_MESSAGES, ctx.getString(R.string.ch_messages), NotificationManager.IMPORTANCE_HIGH))
+    nm.createNotificationChannel(NotificationChannel(CH_RESULTS, ctx.getString(R.string.ch_results), NotificationManager.IMPORTANCE_DEFAULT))
     nm.createNotificationChannel(NotificationChannel(CH_TRANSFERS, ctx.getString(R.string.ch_transfers), NotificationManager.IMPORTANCE_LOW))
     nm.createNotificationChannel(NotificationChannel(CH_BACKGROUND, ctx.getString(R.string.ch_background), NotificationManager.IMPORTANCE_MIN))
     channelsMade = true
   }
 }
 
-/** Accept / Decline / Cancel buttons on the notifications. */
+/** Buttons and the reply field on the notifications. */
 class GigaActionReceiver : BroadcastReceiver() {
   override fun onReceive(c: Context, i: Intent) {
     val id = i.getStringExtra("id") ?: return
+    if (!GigaNotify.alive) {
+      // Process was restarted without the app: nothing is waiting for this answer any more.
+      if (i.action != "stop") GigaNotify.showPaused(c)
+      NotificationManagerCompat.from(c).cancel(GigaNotify.notifId(id))
+      return
+    }
     try {
       when (i.action) {
         "accept" -> GigaNotify.nativeRespond(id, true)
         "decline" -> GigaNotify.nativeRespond(id, false)
         "cancel" -> GigaNotify.nativeCancel(id)
+        "stop" -> GigaNotify.nativeStopBackground()
+        "read" -> GigaNotify.nativeMarkRead(id)
+        "reply" -> {
+          val text = RemoteInput.getResultsFromIntent(i)?.getCharSequence(GigaNotify.KEY_REPLY)?.toString()?.trim()
+          if (!text.isNullOrEmpty()) {
+            GigaNotify.replied(c.applicationContext, id, text)
+            GigaNotify.nativeReply(id, text)
+          }
+          return
+        }
       }
     } catch (e: UnsatisfiedLinkError) {
-      // Process was restarted without the app: nothing is waiting for this answer any more.
+      return
     }
-    if (i.action != "cancel") NotificationManagerCompat.from(c).cancel(GigaNotify.notifId(id))
+    if (i.action == "accept" || i.action == "decline") NotificationManagerCompat.from(c).cancel(GigaNotify.notifId(id))
   }
 }
 
-/** Keeps the process (and with it the Rust receiver: LAN server, discovery, P2P) alive in the background. */
+/** After a reboot or an update Android does not let us start the receiver without the app: offer it with one tap. */
+class GigaBootReceiver : BroadcastReceiver() {
+  override fun onReceive(c: Context, i: Intent) {
+    if (i.action == Intent.ACTION_BOOT_COMPLETED || i.action == Intent.ACTION_MY_PACKAGE_REPLACED) GigaNotify.showPaused(c)
+  }
+}
+
+/** Keeps the process (and with it the Rust receiver: LAN, discovery, P2P) alive in the background. */
 class GigaService : Service() {
   private var multicast: WifiManager.MulticastLock? = null
 
@@ -164,16 +310,24 @@ class GigaService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    val o = JSONObject().put("title", intent?.getStringExtra("title")).put("text", intent?.getStringExtra("text"))
+    if (intent == null || !GigaNotify.alive) {
+      // Restarted by the system after it ended the process: there is no Rust runtime behind this service.
+      GigaNotify.showPaused(this)
+      stopSelf()
+      return START_NOT_STICKY
+    }
+    val o = JSONObject().put("title", intent.getStringExtra("title")).put("text", intent.getStringExtra("text"))
     val n = GigaNotify.builder(this, GigaNotify.CH_BACKGROUND, o)
       .setOngoing(true)
       .setSilent(true)
       .setPriority(NotificationCompat.PRIORITY_MIN)
+      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
+      .addAction(0, intent.getStringExtra("stop"), GigaNotify.action(this, "stop", "service"))
       .build()
     if (Build.VERSION.SDK_INT >= 29) startForeground(GigaNotify.SERVICE_NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     else startForeground(GigaNotify.SERVICE_NOTIFICATION, n)
-    // Not sticky: a restart by the system would have no Rust runtime behind it.
-    return START_NOT_STICKY
+    // Sticky, so a system kill brings us back far enough to tell the user (see above).
+    return START_STICKY
   }
 
   override fun onDestroy() {

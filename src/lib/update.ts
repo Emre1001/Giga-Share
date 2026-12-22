@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { UpdateKind } from "./api";
+import { api, type UpdateKind } from "./api";
 
 const REPO = "Emre1001/Giga-Share";
 const DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
@@ -19,6 +19,13 @@ interface GigaNative {
   cancelUpdate(): void;
   setDarkBars(dark: boolean): void;
   insets(): string;
+  /** JSON `NativeStatus`. */
+  status?(): string;
+  requestLocalNetwork?(): void;
+  requestNotifications?(): void;
+  requestBattery?(): void;
+  /** P2P id of the conversation whose notification was tapped, or "". */
+  takeChat?(): string;
 }
 type UpdateEvent = { type: "progress"; percent: number } | { type: "handoff" } | { type: "error"; message: string };
 declare global {
@@ -111,7 +118,6 @@ export function useUpdater(kind: UpdateKind, current: string) {
   const install = useCallback(async () => {
     if (!info) return;
     if (kind === "manual") {
-      const { api } = await import("./api");
       api.openReleases().catch(() => {});
       return setInfo(null);
     }
@@ -167,8 +173,7 @@ export function useUpdater(kind: UpdateKind, current: string) {
   }, [phase, install]);
 
   /** Fallback when the in-app install keeps failing: the release page always works. */
-  const openPage = useCallback(async () => {
-    const { api } = await import("./api");
+  const openPage = useCallback(() => {
     api.openReleases().catch(() => {});
     setInfo(null);
   }, []);

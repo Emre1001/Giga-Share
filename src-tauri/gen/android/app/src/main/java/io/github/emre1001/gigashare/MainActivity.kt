@@ -25,6 +25,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
 
+/** Android 17: without it the system drops all LAN traffic of apps targeting 37 (discovery and transfers). */
+private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 private const val RELEASES = "https://github.com/Emre1001/Giga-Share/releases/download/"
 
 class MainActivity : TauriActivity() {
@@ -33,6 +35,8 @@ class MainActivity : TauriActivity() {
   private var insets: Insets = Insets.NONE
   @Volatile private var updateCancelled = false
   private var updateHandedOff = false
+  /** Conversation to open, from a tapped message notification. */
+  private var openChat: String? = null
   private val updateDir get() = File(cacheDir, "updates")
 
   // Back closes the newest overlay in the web layer; only with nothing open does the system leave the app.
@@ -59,16 +63,54 @@ class MainActivity : TauriActivity() {
       acquire()
     }
     val wanted = mutableListOf<String>()
+    if (Build.VERSION.SDK_INT >= 37) wanted += LOCAL_NETWORK
     if (Build.VERSION.SDK_INT >= 33) wanted += Manifest.permission.POST_NOTIFICATIONS
     if (Build.VERSION.SDK_INT <= 29) wanted += Manifest.permission.WRITE_EXTERNAL_STORAGE
     val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-    if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+    if (missing.isNotEmpty()) {
+      getSharedPreferences("permissions", Context.MODE_PRIVATE).edit()
+        .putBoolean("asked_lan", true).putBoolean("asked_notify", true).apply()
+      requestPermissions(missing.toTypedArray(), 1)
+    }
     handleShare(intent)
+    if (savedInstanceState == null) handleChat(intent)
+  }
+
+  private fun handleChat(intent: Intent?) {
+    openChat = intent?.getStringExtra("chat") ?: return
+    webView?.evaluateJavascript("window.dispatchEvent(new Event('gs-open-chat'))", null)
+  }
+
+  private fun has(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+  override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    permissionsChanged()
+  }
+
+  /** Permissions may have changed (prompt answered, back from the system settings): search again, refresh the UI. */
+  private fun permissionsChanged() {
+    try { if (GigaNotify.alive) GigaNotify.nativeRescan() } catch (e: UnsatisfiedLinkError) { }
+    webView?.evaluateJavascript("window.dispatchEvent(new Event('gs-permissions'))", null)
+  }
+
+  private fun openAppSettings() = startActivity(
+    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+
+  /** Opens the first of these system screens that exists on this device. */
+  private fun openFirst(vararg intents: Intent) {
+    for (i in intents) try { startActivity(i); return } catch (e: Exception) { }
+  }
+
+  override fun onPause() {
+    GigaNotify.inFront = false
+    super.onPause()
   }
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     handleShare(intent)
+    handleChat(intent)
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -92,6 +134,8 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    GigaNotify.inFront = true
+    permissionsChanged()
     // Process survived in the background without UI (app swiped away): Rust attaches a new webview.
     try { GigaNotify.nativeEnsureWindow() } catch (e: UnsatisfiedLinkError) { }
     // Back from the system installer (installed or cancelled): the APK is no longer needed.
@@ -109,14 +153,55 @@ class MainActivity : TauriActivity() {
   }
 
   /** `window.GigaNative` in the web layer. */
+  @androidx.annotation.Keep
   inner class Bridge {
     @JavascriptInterface fun insets(): String = insetsJson()
+
+    @JavascriptInterface fun takeChat(): String {
+      val chat = openChat ?: ""
+      openChat = null
+      return chat
+    }
 
     @JavascriptInterface fun setDarkBars(dark: Boolean) = runOnUiThread {
       WindowCompat.getInsetsController(window, window.decorView).apply {
         isAppearanceLightStatusBars = !dark
         isAppearanceLightNavigationBars = !dark
       }
+    }
+
+    @JavascriptInterface fun status(): String {
+      val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+      return JSONObject()
+        .put("localNetwork", Build.VERSION.SDK_INT < 37 || has(LOCAL_NETWORK))
+        .put("notifications", androidx.core.app.NotificationManagerCompat.from(this@MainActivity).areNotificationsEnabled())
+        .put("battery", pm.isIgnoringBatteryOptimizations(packageName)).toString()
+    }
+
+    /** Asks for the permission, or opens the app's settings once Android no longer shows the prompt. */
+    @JavascriptInterface fun requestLocalNetwork() = ask(LOCAL_NETWORK, "asked_lan") { openAppSettings() }
+
+    @JavascriptInterface fun requestNotifications() {
+      val settings = {
+        openFirst(Intent("android.settings.APP_NOTIFICATION_SETTINGS").putExtra("android.provider.extra.APP_PACKAGE", packageName),
+          Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+      }
+      if (Build.VERSION.SDK_INT >= 33 && !has(Manifest.permission.POST_NOTIFICATIONS)) ask(Manifest.permission.POST_NOTIFICATIONS, "asked_notify", settings)
+      else runOnUiThread { settings() }
+    }
+
+    private fun ask(permission: String, key: String, otherwise: () -> Unit) = runOnUiThread {
+      val prefs = getSharedPreferences("permissions", Context.MODE_PRIVATE)
+      if (shouldShowRequestPermissionRationale(permission) || !prefs.getBoolean(key, false)) {
+        prefs.edit().putBoolean(key, true).apply()
+        requestPermissions(arrayOf(permission), 2)
+      } else otherwise()
+    }
+
+    /** Doze cuts the network while the phone lies still, unless the user exempts the app. */
+    @JavascriptInterface fun requestBattery() = runOnUiThread {
+      openFirst(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")),
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
     }
 
     @JavascriptInterface fun canInstallPackages(): Boolean =

@@ -1,87 +1,103 @@
-//! LAN mode: the shared protocol over TCP.
+//! LAN entry points. Current versions talk to each other over the encrypted P2P endpoint, dialled directly
+//! at the peer's LAN address. The plain TCP server only remains for versions before 1.2, and can be turned off
+//! (`lan_encrypted_only`).
 
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
-use crate::protocol::{self, Via};
-use crate::state::AppState;
+use crate::protocol::{self, Source, Via};
+use crate::state::{AppState, Peer};
 
 const BUF: usize = 256 * 1024;
 
-/// (Re)binds the TCP server on the configured port.
+/// (Re)binds the TCP server on the configured port, or stops it.
 pub fn restart_server(app: &AppHandle) {
     let state = app.state::<AppState>();
     if let Some(old) = state.lan_server.lock().unwrap().take() {
         old.abort();
     }
+    *state.lan_error.lock().unwrap() = None;
+    let s = state.settings();
+    if s.lan_encrypted_only {
+        return;
+    }
     let app2 = app.clone();
+    let port = s.port;
     let handle = tauri::async_runtime::spawn(async move {
-        let port = app2.state::<AppState>().settings().port;
-        let listener = match TcpListener::bind(("0.0.0.0", port)).await {
-            Ok(l) => l,
-            Err(e) => {
-                let msg = format!("Cannot listen on TCP port {port}: {e}");
-                log::error!("{msg}");
-                *app2.state::<AppState>().lan_error.lock().unwrap() = Some(msg.clone());
-                let _ = app2.emit("app_error", msg);
-                return;
+        let mut tries = 0;
+        let listener = loop {
+            match TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(l) => break l,
+                // The previous listener may need a moment to go away.
+                Err(_) if tries < 5 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Err(e) => {
+                    let msg = format!("Cannot listen on TCP port {port}: {e}");
+                    log::error!("{msg}");
+                    *app2.state::<AppState>().lan_error.lock().unwrap() = Some(msg.clone());
+                    let _ = app2.emit("app_error", msg);
+                    return;
+                }
             }
         };
-        *app2.state::<AppState>().lan_error.lock().unwrap() = None;
+        let slots = Arc::new(Semaphore::new(16));
         loop {
-            let Ok((stream, addr)) = listener.accept().await else { continue };
+            let Ok((stream, addr)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
             let _ = stream.set_nodelay(true);
             let ip = addr.ip().to_canonical().to_string();
-            let peer = peer_name(&app2, &ip).unwrap_or(ip);
+            let peer = by_ip(&app2, &ip).map(|p| p.name).unwrap_or_default();
             let (r, w) = stream.into_split();
-            let id = uuid::Uuid::new_v4().to_string();
-            let fut = protocol::receive(
-                app2.clone(),
-                BufReader::with_capacity(BUF, r),
-                BufWriter::with_capacity(BUF, w),
-                id.clone(),
-                peer,
-                Via::Lan,
-                true,
-                None,
-            );
-            protocol::spawn_transfer(app2.clone(), id, fut);
+            let app3 = app2.clone();
+            tauri::async_runtime::spawn(async move {
+                let src = Source { peer, key: ip, peer_id: None, via: Via::Lan, known: false, secure: false, closed: None };
+                protocol::incoming(app3, BufReader::with_capacity(BUF, r), BufWriter::with_capacity(BUF, w), src).await;
+                drop(slot);
+            });
         }
     });
     *state.lan_server.lock().unwrap() = Some(handle);
 }
 
-fn peer_name(app: &AppHandle, ip: &str) -> Option<String> {
+fn by_ip(app: &AppHandle, ip: &str) -> Option<Peer> {
     let state = app.state::<AppState>();
     let peers = state.peers.lock().unwrap();
-    peers.values().find(|(p, _)| p.ip == ip).map(|(p, _)| p.name.clone())
+    peers.values().find(|e| e.peer.ip == ip).map(|e| e.peer.clone())
 }
 
-pub fn send(app: AppHandle, ip: String, port: u16, paths: Vec<String>) -> Result<String, String> {
-    let files = protocol::collect_files(&paths)?;
+pub fn send(app: AppHandle, instance: &str, files: Vec<protocol::LocalFile>) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let peer = state.peers.lock().unwrap().get(instance).map(|e| e.peer.clone()).ok_or("Device went offline")?;
+    if let (Some(id), Some(_)) = (&peer.p2p_id, peer.quic_port) {
+        return crate::p2p::send_files(app.clone(), id.clone(), peer.name.clone(), Via::Lan, files);
+    }
+    if state.settings().lan_encrypted_only {
+        return Err(format!("{} runs an old version without encryption. Update it, or allow old versions in the settings.", peer.name));
+    }
     let id = uuid::Uuid::new_v4().to_string();
-    let peer = peer_name(&app, &ip).unwrap_or_else(|| ip.clone());
     let (app2, id2) = (app.clone(), id.clone());
     let fut = async move {
-        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((ip.as_str(), port)))
+        let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((peer.ip.as_str(), peer.port)))
             .await
-            .map_err(|_| format!("Cannot reach {peer} ({ip}:{port}) — same network? Firewall?"))?
-            .map_err(|e| format!("Cannot connect to {peer}: {e}"))?;
+            .map_err(|_| format!("Cannot reach {} ({}:{}). Same network? Firewall?", peer.name, peer.ip, peer.port))?
+            .map_err(|e| format!("Cannot connect to {}: {e}", peer.name))?;
         let _ = stream.set_nodelay(true);
         let (r, w) = stream.into_split();
-        protocol::send(
-            app2,
-            BufReader::with_capacity(BUF, r),
-            BufWriter::with_capacity(BUF, w),
-            id2,
-            peer,
-            Via::Lan,
-            files,
-        )
-        .await
+        let job = protocol::Job { id: &id2, session: "", peer: &peer.name, via: Via::Lan, secure: false, proto: 3 };
+        protocol::send_started(&app2, &job, &files);
+        protocol::send(&app2, BufReader::with_capacity(BUF, r), BufWriter::with_capacity(BUF, w), &job, &files)
+            .await
+            .map_err(|f| f.msg)
     };
-    protocol::spawn_transfer(app, id.clone(), fut);
+    protocol::spawn_transfer(app.clone(), id.clone(), fut);
     Ok(id)
 }

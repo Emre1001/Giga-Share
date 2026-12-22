@@ -54,7 +54,11 @@ fn post(cmd: serde_json::Value) {
 /// Starts or stops the foreground service ("keep running in background" setting).
 pub fn service(app: &AppHandle) {
     let on = app.state::<AppState>().settings().minimize_to_tray;
-    post(json!({ "kind": "service", "on": on, "title": text(app, "bgTitle", ""), "text": text(app, "bgText", "") }));
+    post(json!({
+        "kind": "service", "on": on, "title": text(app, "bgTitle", ""), "text": text(app, "bgText", ""), "stop": text(app, "stop", ""),
+        // Shown when the system ended the process: Rust is not there any more to translate it.
+        "pausedTitle": text(app, "pausedTitle", ""), "pausedText": text(app, "pausedText", ""),
+    }));
 }
 
 pub fn request(app: &AppHandle, id: &str, title: &str, body: &str) {
@@ -64,13 +68,26 @@ pub fn request(app: &AppHandle, id: &str, title: &str, body: &str) {
     }));
 }
 
+/// A chat message; the notification collects the conversation and offers an inline reply.
+pub fn message(app: &AppHandle, peer: &str, name: &str, body: &str) {
+    post(json!({
+        "kind": "message", "id": format!("chat:{peer}"), "peer": peer, "title": name, "text": body,
+        "you": text(app, "you", ""), "reply": text(app, "reply", ""), "markRead": text(app, "markRead", ""),
+    }));
+}
+
 /// `percent` < 0 shows an indeterminate bar.
 pub fn progress(app: &AppHandle, id: &str, title: &str, body: &str, percent: i32) {
     post(json!({ "kind": "progress", "id": id, "title": title, "text": body, "percent": percent, "cancel": text(app, "cancel", "") }));
 }
 
-pub fn finished(_app: &AppHandle, id: &str, title: &str, body: &str) {
-    post(json!({ "kind": "done", "id": id, "title": title, "text": body }));
+/// With a `path` (received files) the notification opens it, and the gallery learns about it.
+pub fn finished(app: &AppHandle, id: &str, title: &str, body: &str, path: Option<&str>) {
+    post(json!({ "kind": "done", "id": id, "title": title, "text": body, "path": path, "open": text(app, "open", "") }));
+}
+
+pub fn open_file(path: &str) {
+    post(json!({ "kind": "open", "path": path }));
 }
 
 pub fn clear(id: &str) {
@@ -166,5 +183,51 @@ pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeCancel
     let id = jstr(&mut env, &id);
     if let Some(app) = APP.get() {
         crate::desktop::cancel(app, &id);
+    }
+}
+
+/// Inline reply from a message notification.
+#[no_mangle]
+pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeReply(mut env: JNIEnv, _: JClass, peer: JString, body: JString) {
+    let (peer, body) = (jstr(&mut env, &peer), jstr(&mut env, &body));
+    let Some(app) = APP.get() else { return };
+    // Called on the main thread: writing the history belongs elsewhere.
+    std::thread::spawn(move || {
+        crate::messages::mark_read(app, &peer);
+        if let Err(e) = crate::messages::send(app, &peer, &body) {
+            log::warn!("reply: {e}");
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeMarkRead(mut env: JNIEnv, _: JClass, peer: JString) {
+    let peer = jstr(&mut env, &peer);
+    if let Some(app) = APP.get() {
+        std::thread::spawn(move || crate::messages::mark_read(app, &peer));
+    }
+}
+
+/// "Stop" on the background notification: same as switching the setting off.
+#[no_mangle]
+pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeStopBackground(_: JNIEnv, _: JClass) {
+    let Some(app) = APP.get() else { return };
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let s = crate::state::Settings { minimize_to_tray: false, ..state.settings() };
+        if state.save_settings(s.clone()).is_ok() {
+            use tauri::Emitter;
+            let _ = app.emit("settings_changed", s);
+            service(app);
+        }
+    });
+}
+
+/// The local-network permission was just granted, or the network changed: search right away.
+#[no_mangle]
+pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeRescan(_: JNIEnv, _: JClass) {
+    if let Some(app) = APP.get() {
+        crate::discovery::scan_now(app);
+        crate::p2p::network_changed(app);
     }
 }

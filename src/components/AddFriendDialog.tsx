@@ -1,55 +1,26 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { QRCodeSVG } from "qrcode.react";
-import { Html5Qrcode } from "html5-qrcode";
-import { X, Radar as RadarIcon, QrCode, KeyRound, ScanLine, UserPlus, Loader2 } from "lucide-react";
-import { stagger, type Peer } from "../lib/api";
-import { Modal } from "./Modal";
+import { Radar, QrCode, KeyRound, ScanLine, UserPlus, Loader2, ClipboardPaste } from "lucide-react";
+import type { Peer } from "../lib/api";
+import { easeIn, easeOut, item, spring } from "../lib/motion";
+import { DialogHead, Modal } from "./Modal";
 import { Avatar } from "./Avatar";
 import { OsIcon } from "./OsIcon";
+import { Segmented } from "./Segmented";
+import { Sonar } from "./Sonar";
 import { useT } from "../lib/i18n";
 
-type Tab = "nearby" | "qr" | "code";
+const Scanner = lazy(() => import("./Scanner"));
+export type AddTab = "nearby" | "qr" | "code";
+const ORDER: AddTab[] = ["nearby", "qr", "code"];
 
 interface Props {
-  tab: Tab | null;
-  onTab: (t: Tab | null) => void;
+  tab: AddTab | null;
+  onTab: (t: AddTab | null) => void;
   code: string;
   nearby: Peer[];
   onAdd: (code: string, name: string) => Promise<boolean>;
-}
-
-const TABS = [
-  { id: "nearby", label: "tabNearby", icon: RadarIcon },
-  { id: "qr", label: "tabQr", icon: QrCode },
-  { id: "code", label: "tabCode", icon: KeyRound },
-] as const;
-
-function Scanner({ onCode }: { onCode: (c: string) => void }) {
-  const { t } = useT();
-  const [error, setError] = useState("");
-  const cb = useRef(onCode);
-  cb.current = onCode;
-  useEffect(() => {
-    const scanner = new Html5Qrcode("qr-reader", false);
-    let running = false;
-    let done = false;
-    scanner
-      .start({ facingMode: "environment" }, { fps: 10, qrbox: 220 }, text => {
-        if (done || !/giga-/i.test(text)) return;
-        done = true;
-        cb.current(text.trim());
-      }, () => {})
-      .then(() => { running = true; })
-      .catch(e => setError(t("cameraUnavailable", { e: String(e) })));
-    return () => { if (running) scanner.stop().then(() => scanner.clear()).catch(() => {}); };
-  }, [t]);
-  return (
-    <>
-      <div id="qr-reader" />
-      {error && <p className="xfer-msg err">{error}</p>}
-    </>
-  );
 }
 
 export function AddFriendDialog({ tab, onTab, code, nearby, onAdd }: Props) {
@@ -58,9 +29,16 @@ export function AddFriendDialog({ tab, onTab, code, nearby, onAdd }: Props) {
   const [name, setName] = useState("");
   const [scan, setScan] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [dir, setDir] = useState(1);
+  const close = () => onTab(null);
 
   useEffect(() => { if (!tab) { setScan(false); setBusy(null); } }, [tab]);
 
+  const go = (next: AddTab) => {
+    setDir(ORDER.indexOf(next) >= ORDER.indexOf(tab ?? "nearby") ? 1 : -1);
+    setScan(false);
+    onTab(next);
+  };
   const add = async (c: string, n: string, key = c) => {
     setBusy(key);
     const ok = await onAdd(c, n);
@@ -69,41 +47,33 @@ export function AddFriendDialog({ tab, onTab, code, nearby, onAdd }: Props) {
   };
 
   return (
-    <Modal open={tab !== null} onClose={() => onTab(null)}>
-      <div className="dialog-head">
-        <div>
-          <h3>{t("addAFriend")}</h3>
-          <p className="sub">{t("addAFriendSub")}</p>
-        </div>
-        <button className="icon-btn" onClick={() => onTab(null)}><X /></button>
-      </div>
+    <Modal open={tab !== null} onClose={close} label={t("addFriend")}>
+      <DialogHead title={t("addFriend")} sub={t("addFriendSub")} onClose={close} />
+      <Segmented label={t("addFriend")} value={tab ?? "nearby"} onChange={go} options={[
+        { value: "nearby", label: t("tabNearby"), icon: <Radar /> },
+        { value: "qr", label: t("tabQr"), icon: <QrCode /> },
+        { value: "code", label: t("tabCode"), icon: <KeyRound /> },
+      ]} />
 
-      <div className="tabs" role="tablist">
-        {TABS.map(x => (
-          <button key={x.id} role="tab" aria-selected={tab === x.id} onClick={() => { onTab(x.id); setScan(false); }}>
-            {tab === x.id && <motion.span className="tab-bg" layoutId="tab-bg" transition={{ type: "spring", damping: 26, stiffness: 320 }} />}
-            <x.icon /><span>{t(x.label)}</span>
-          </button>
-        ))}
-      </div>
-
-      <AnimatePresence mode="wait">
-        <motion.div key={`${tab}-${scan}`} initial={{ opacity: 0, x: 16 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -16 }}
-          transition={{ duration: 0.22 }} style={{ minHeight: 220 }}>
-          {tab === "nearby" && (
-            nearby.length === 0 ? (
+      <div className="tab-body">
+        <AnimatePresence mode="popLayout" initial={false} custom={dir}>
+          <motion.div key={`${tab}-${scan}`} custom={dir}
+            variants={{ in: (d: number) => ({ opacity: 0, x: d * 32 }), on: { opacity: 1, x: 0 }, out: (d: number) => ({ opacity: 0, x: d * -24, transition: { duration: 0.15, ease: easeIn } }) }}
+            initial="in" animate="on" exit="out" transition={{ duration: 0.36, ease: easeOut }}>
+            {tab === "nearby" && (nearby.length === 0 ? (
               <div className="empty">
-                <div className="empty-art pulse"><RadarIcon /></div>
-                {t("noNearby")}<br />{t("noNearbyHint")}
+                <Sonar small><Radar /></Sonar>
+                <b>{t("noNearby")}</b>
+                <p>{t("noNearbyHint")}</p>
               </div>
             ) : (
               <div className="list">
                 {nearby.map((p, i) => (
-                  <motion.div className="row" key={p.id} {...stagger(i)}>
+                  <motion.div className="row" key={p.id} {...item(i)}>
                     <Avatar id={p.p2p_id!} name={p.name} />
-                    <span className="ellipsis">
+                    <span className="grow">
                       <b className="ellipsis">{p.name}</b>
-                      <small style={{ display: "flex", gap: 6, alignItems: "center" }}><OsIcon os={p.os_type} type={p.device_type} size={12} />{p.ip}</small>
+                      <small className="with-ic"><OsIcon os={p.os_type} type={p.device_type} size={12} />{p.ip}</small>
                     </span>
                     <button className="btn btn-primary btn-sm" disabled={busy !== null} onClick={() => add(p.p2p_id!, p.name, p.id)}>
                       {busy === p.id ? <Loader2 className="spin" /> : <UserPlus />}{t("add")}
@@ -111,42 +81,39 @@ export function AddFriendDialog({ tab, onTab, code, nearby, onAdd }: Props) {
                   </motion.div>
                 ))}
               </div>
-            )
-          )}
+            ))}
 
-          {tab === "qr" && (scan ? (
-            <Scanner onCode={c => { setScan(false); onTab("code"); setInput(c); }} />
-          ) : (
-            <div style={{ display: "grid", gap: 14, justifyItems: "center" }}>
-              <motion.div className="qr" initial={{ scale: 0.9, rotate: -2 }} animate={{ scale: 1, rotate: 0 }} transition={{ type: "spring", damping: 14 }}>
-                {code ? <QRCodeSVG value={code} size={200} level="M" /> : <Loader2 className="spin" />}
-              </motion.div>
-              <p className="muted" style={{ fontSize: 13, textAlign: "center" }}>{t("scanHint")}</p>
-              <button className="btn btn-line" onClick={() => setScan(true)}><ScanLine />{t("scanTheirs")}</button>
-            </div>
-          ))}
+            {tab === "qr" && (scan ? (
+              <Suspense fallback={<div className="scanner"><Loader2 className="spin" /></div>}>
+                <Scanner onCode={c => { setInput(c); go("code"); }} />
+              </Suspense>
+            ) : (
+              <div className="qr-view">
+                <motion.div className="qr" initial={{ scale: 0.8, rotate: -4 }} animate={{ scale: 1, rotate: 0 }} transition={spring}>
+                  {code ? <QRCodeSVG value={code} size={200} level="M" /> : <Loader2 className="spin" />}
+                </motion.div>
+                <p>{t("scanHint")}</p>
+                <button className="btn btn-line" onClick={() => setScan(true)}><ScanLine />{t("scanTheirs")}</button>
+              </div>
+            ))}
 
-          {tab === "code" && (
-            <div style={{ display: "grid", gap: 10 }}>
-              <div className="field">
-                <label>{t("friendCode")}</label>
-                <textarea className="input mono" rows={3} placeholder="GIGA-XXXX-XXXX-…" value={input}
-                  onChange={e => setInput(e.target.value)} />
-              </div>
-              <div className="field">
-                <label>{t("name")} <span className="muted">{t("nameOptional")}</span></label>
-                <input className="input" value={name} onChange={e => setName(e.target.value)}
-                  onKeyDown={e => e.key === "Enter" && input.trim() && add(input, name)} />
-              </div>
-              <div className="dialog-actions" style={{ marginTop: 6 }}>
-                <button className="btn btn-primary" disabled={!input.trim() || busy !== null} onClick={() => add(input, name)}>
+            {tab === "code" && (
+              <form className="form" onSubmit={e => { e.preventDefault(); if (input.trim()) add(input, name); }}>
+                <label className="field"><span>{t("friendCode")}</span>
+                  <textarea className="input mono" rows={3} placeholder="GIGA-XXXX-XXXX-…" autoCapitalize="characters" autoCorrect="off" spellCheck={false} value={input} onChange={e => setInput(e.target.value)} />
+                </label>
+                <button type="button" className="btn btn-soft btn-sm self-start" onClick={() => navigator.clipboard.readText().then(setInput).catch(() => {})}><ClipboardPaste />{t("paste")}</button>
+                <label className="field"><span>{t("nameOptional")}</span>
+                  <input className="input" value={name} maxLength={40} enterKeyHint="send" onChange={e => setName(e.target.value)} />
+                </label>
+                <button className="btn btn-primary" disabled={!input.trim() || busy !== null}>
                   {busy ? <Loader2 className="spin" /> : <UserPlus />}{t("sendRequest")}
                 </button>
-              </div>
-            </div>
-          )}
-        </motion.div>
-      </AnimatePresence>
+              </form>
+            )}
+          </motion.div>
+        </AnimatePresence>
+      </div>
     </Modal>
   );
 }

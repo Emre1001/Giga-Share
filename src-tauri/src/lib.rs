@@ -5,6 +5,7 @@ mod desktop;
 mod discovery;
 mod friends;
 mod hotspot;
+mod messages;
 mod p2p;
 mod protocol;
 mod state;
@@ -24,10 +25,10 @@ pub fn run() {
     #[cfg(desktop)]
     {
         // Must be the first plugin: a second launch (e.g. "Send with Giga-Share") hands its files to us and exits.
+        if state::dev_var("GIGASHARE_CONFIG_DIR").is_none() {
+            builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| desktop::on_second_instance(app, argv, cwd)));
+        }
         builder = builder
-            .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-                desktop::on_second_instance(app, argv, cwd)
-            }))
             .plugin(tauri_plugin_autostart::init(
                 tauri_plugin_autostart::MacosLauncher::LaunchAgent,
                 Some(vec!["--minimized"]),
@@ -46,6 +47,7 @@ pub fn run() {
                 None => app.path().app_config_dir()?,
             };
             app.manage(state::AppState::new(config_dir));
+            commands::clean_cache(app.handle());
 
             let cwd = std::env::current_dir().unwrap_or_default();
             let args: Vec<String> = std::env::args().collect();
@@ -81,6 +83,11 @@ pub fn run() {
             commands::open_download_folder,
             commands::check_presence,
             commands::set_language,
+            commands::scan_now,
+            commands::send_message,
+            commands::mark_read,
+            commands::delete_chat,
+            commands::open_link,
             commands::hotspot_start,
             commands::hotspot_stop,
         ])

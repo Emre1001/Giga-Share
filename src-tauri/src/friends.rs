@@ -6,6 +6,19 @@ pub struct Friend {
     pub id: String,
     pub display_name: String,
     pub added_at: u64,
+    #[serde(default)]
+    pub link: Link,
+}
+
+/// Whether the friendship is mutual yet.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Link {
+    #[default]
+    Ok,
+    /// Our request has not been answered; it is repeated when they come online.
+    Pending,
+    Declined,
 }
 
 /// `GIGA-XXXX-...` — 64 hex chars in 16 groups of 4.

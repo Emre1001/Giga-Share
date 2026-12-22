@@ -13,14 +13,14 @@ export function UpdateDialog({ u, kind }: { u: U; kind: UpdateKind }) {
   const onClose = busy ? undefined : phase === "available" ? u.later : u.close;
 
   return (
-    <Modal open={!!info} onClose={onClose}>
+    <Modal open={!!info} onClose={onClose} label={t("updateTitle")}>
       {info && (
         <div aria-live="polite">
           <div className="dialog-head">
             <span className={`update-ic ${phase === "error" ? "err" : ""}`}>
               {phase === "error" ? <AlertCircle /> : phase === "handoff" ? <CheckCircle2 /> : <Download />}
             </span>
-            <div style={{ minWidth: 0 }}>
+            <div className="grow">
               <h3>{t(phase === "error" ? "updateError" : phase === "handoff" ? "updateHandoffTitle" : "updateTitle")}</h3>
               <p className="sub">
                 {phase === "available" && t("updateBody", { version: info.version, current: info.current })}
@@ -34,10 +34,10 @@ export function UpdateDialog({ u, kind }: { u: U; kind: UpdateKind }) {
           </div>
 
           {phase === "available" && kind === "manual" && <p className="sub update-manual">{t("updateManual")}</p>}
-          {phase === "error" && u.error && <p className="mono update-error">{u.error}</p>}
+          {phase === "error" && u.error && <p className="mono error-box">{u.error}</p>}
           {phase === "available" && info.notes && (
             <div className="update-notes">
-              <span className="eyebrow">{t("updateNotes")}</span>
+              <b>{t("updateNotes")}</b>
               <p>{info.notes}</p>
             </div>
           )}
@@ -45,16 +45,16 @@ export function UpdateDialog({ u, kind }: { u: U; kind: UpdateKind }) {
           {busy && (
             <div className="update-progress">
               <div className={`bar ${phase === "installing" || percent === 0 ? "indet" : ""}`}>
-                <i style={{ width: `${percent}%` }} />
+                <i style={{ transform: `scaleX(${percent / 100})` }} />
               </div>
               <span className="mono muted">{phase === "installing" ? t("updateInstalling") : `${Math.round(percent)} %`}</span>
             </div>
           )}
 
-          <div className="dialog-actions">
+          <div className="btn-row end">
             {phase === "available" && (
               <>
-                <button className="btn btn-ghost" style={{ marginRight: "auto" }} onClick={u.skip}>{t("updateSkip")}</button>
+                <button className="btn btn-quiet" onClick={u.skip}>{t("updateSkip")}</button>
                 <button className="btn btn-line" onClick={u.later}>{t("updateLater")}</button>
                 <button className="btn btn-primary" autoFocus onClick={u.install}>
                   <Download />{t(kind === "manual" ? "updateOpenPage" : "updateInstall")}

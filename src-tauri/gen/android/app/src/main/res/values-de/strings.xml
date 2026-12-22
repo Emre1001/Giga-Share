@@ -3,4 +3,6 @@
     <string name="ch_requests">Übertragungsanfragen</string>
     <string name="ch_transfers">Übertragungen</string>
     <string name="ch_background">Empfangsbereit</string>
+    <string name="ch_messages">Nachrichten</string>
+    <string name="ch_results">Fertige Übertragungen</string>
 </resources>
