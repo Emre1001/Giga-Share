@@ -1,508 +1,460 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AnimatePresence, motion } from "framer-motion";
+import { AlertCircle, ArrowDownLeft, ArrowUpRight, Check, CheckCircle2, Info, MessageCircle, MessagesSquare, Send, Settings as SettingsIcon, Trash2, Users, X, ArrowUpDown } from "lucide-react";
 import {
-  Wifi, Globe, Type, Settings as SettingsIcon, Sun, Moon, Monitor, X, FileText, Send,
-  AlertCircle, CheckCircle2, Info, UserPlus, Zap, Check,
-} from "lucide-react";
-import {
-  api, baseName, formatBytes, stagger, ease,
-  type FriendRequest, type HotspotInfo, type Bootstrap, type Friend, type IncomingRequest, type P2pStatus, type Peer, type Settings, type Transfer,
+  api, formatSpeed, setLocale,
+  type Bootstrap, type Friend, type FriendRequest, type HotspotInfo, type IncomingRequest, type LanStatus, type Message,
+  type P2pStatus, type Peer, type Presence, type Route, type Settings, type StartedTransfer, type Status,
 } from "./lib/api";
-import { Radar } from "./components/Radar";
+import { explain, I18nProvider, makeT, resolveLang, useT, type Key, type LangSetting } from "./lib/i18n";
+import { fly, item, spring, swap, useCompact, view, type Dir } from "./lib/motion";
+import { store } from "./lib/store";
 import { applyTheme, switchTheme, type Theme } from "./lib/theme";
-import { I18nProvider, makeT, resolveLang, type LangSetting } from "./lib/i18n";
-import { OsIcon } from "./components/OsIcon";
-import { Friends } from "./components/Friends";
-import { ActiveTransfers, History } from "./components/Transfers";
-import { SettingsSheet } from "./components/SettingsSheet";
-import { Modal } from "./components/Modal";
+import { isRunning, transfers, useActive, useRunningCount } from "./lib/transfers";
+import { useUpdater } from "./lib/update";
+import { AddFriendDialog, type AddTab } from "./components/AddFriendDialog";
+import { AddHostDialog } from "./components/AddHostDialog";
 import { Avatar } from "./components/Avatar";
 import { HotspotDialog } from "./components/HotspotDialog";
+import { DialogHead, Modal } from "./components/Modal";
+import { Ring } from "./components/Ring";
+import { FriendRequestDialog, TransferRequest } from "./components/Requests";
+import { SettingsSheet } from "./components/SettingsSheet";
+import { UpdateDialog } from "./components/UpdateDialog";
+import { ActivityView } from "./views/ActivityView";
+import { FriendsView } from "./views/FriendsView";
+import { MessagesView } from "./views/MessagesView";
+import { SendView, trayCount, type Tray } from "./views/SendView";
 
-interface Toast { id: number; text: string; kind: "error" | "success" | "info" }
+type View = "send" | "messages" | "friends" | "activity";
+const VIEWS = [
+  { id: "send", label: "send", icon: Send },
+  { id: "messages", label: "messages", icon: MessagesSquare },
+  { id: "friends", label: "friends", icon: Users },
+  { id: "activity", label: "activity", icon: ArrowUpDown },
+] as const satisfies readonly { id: View; label: Key; icon: unknown }[];
 
-const HISTORY_KEY = "gs-history";
-const store = {
-  get<T>(k: string, d: T): T {
-    try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; }
-  },
-  set(k: string, v: unknown) {
-    try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ }
-  },
-};
+interface Toast { id: number; text: string; kind: "error" | "success" | "info" | "message"; run?: () => void }
+const EMPTY: Tray = { files: [], text: null };
+const uniq = (l: string[]) => [...new Set(l)];
 
 export default function App() {
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [peers, setPeers] = useState<Peer[]>([]);
   const [friends, setFriends] = useState<Friend[]>([]);
-  const [p2p, setP2p] = useState<P2pStatus>({ friend_code: null, error: null });
-  const [transfers, setTransfers] = useState<Map<string, Transfer>>(new Map());
-  const [history, setHistory] = useState<Transfer[]>(() => store.get(HISTORY_KEY, []));
+  const [p2p, setP2p] = useState<P2pStatus>({ friend_code: null, error: null, online: false });
+  const [lan, setLan] = useState<LanStatus>({ ips: [], blocked: false, vpn: false });
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [presence, setPresence] = useState<Record<string, Presence>>({});
   const [requests, setRequests] = useState<IncomingRequest[]>([]);
-  const [pending, setPending] = useState<string[]>([]);
+  const [friendReqs, setFriendReqs] = useState<FriendRequest[]>([]);
+
+  const [page, setPage] = useState<View>("send");
+  const [dir, setDir] = useState(1);
+  const [chat, setChat] = useState<string | null>(null);
+  const [tray, setTray] = useState<Tray>(EMPTY);
   const [dragging, setDragging] = useState(false);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [showText, setShowText] = useState(false);
-  const [text, setText] = useState("");
+  const [showHotspot, setShowHotspot] = useState(false);
+  const [showHosts, setShowHosts] = useState(false);
+  const [adding, setAdding] = useState<AddTab | null>(null);
+  const [removing, setRemoving] = useState<Friend | null>(null);
+  const [hotspot, setHotspot] = useState<HotspotInfo | null>(null);
+  const [asleep, setAsleep] = useState(document.hidden);
+
   const [theme, setTheme] = useState<Theme>(() => store.get("gs-theme", "system"));
   const [langSetting, setLangSetting] = useState<LangSetting>(() => store.get("gs-lang", "system"));
   const lang = resolveLang(langSetting);
+  setLocale(lang);
   const t = useMemo(() => makeT(lang), [lang]);
-  const tRef = useRef(t);
-  tRef.current = t;
   useEffect(() => {
     document.documentElement.lang = lang;
     api.setLanguage(lang).catch(() => {});
   }, [lang]);
-  const changeLang = (l: LangSetting) => { setLangSetting(l); store.set("gs-lang", l); };
-  const [presence, setPresence] = useState<Record<string, boolean>>({});
-  const [waiting, setWaiting] = useState<Set<string>>(new Set());
-  const [friendReqs, setFriendReqs] = useState<FriendRequest[]>([]);
-  const [showHotspot, setShowHotspot] = useState(false);
-  const [hotspot, setHotspot] = useState<HotspotInfo | null>(null);
-
-  // Event handlers registered once need the latest values.
-  const live = useRef({ peers, requests, friends });
-  live.current = { peers, requests, friends };
-
-  const toast = useCallback((text: string, kind: Toast["kind"] = "error") => {
-    const id = Date.now() + Math.random();
-    setToasts(t => [...t, { id, text, kind }]);
-    setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 5000);
-  }, []);
-
   useEffect(() => { applyTheme(theme); }, []);
-  const changeTheme = (t: Theme, el: Element) => {
-    switchTheme(theme, t, el, () => setTheme(t));
-    store.set("gs-theme", t);
+  const changeTheme = (n: Theme, el: Element) => {
+    switchTheme(theme, n, el, () => setTheme(n));
+    store.set("gs-theme", n);
   };
 
-  useEffect(() => store.set(HISTORY_KEY, history.slice(0, 100)), [history]);
+  const compact = useCompact();
+  const updater = useUpdater(boot?.update_kind ?? "manual", boot?.version ?? "");
 
-  // Source of truth updated synchronously, so events arriving between renders see each other.
-  const xf = useRef(new Map<string, Transfer>());
-  const putTransfer = (t: Transfer) => { xf.current.set(t.id, t); setTransfers(new Map(xf.current)); };
-  const dropTransfer = (id: string) => { xf.current.delete(id); setTransfers(new Map(xf.current)); };
-  const patchTransfer = (id: string, f: (t: Transfer) => Transfer) => {
-    const t = xf.current.get(id);
-    if (t) putTransfer(f(t));
-  };
+  // Event handlers are registered once and need the latest values.
+  const live = useRef({ peers, requests, friends, t, page, chat, tray });
+  live.current = { peers, requests, friends, t, page, chat, tray };
+
+  const toast = useCallback((text: string, kind: Toast["kind"] = "info", run?: () => void) => {
+    const id = Date.now() + Math.random();
+    setToasts(l => [...l.filter(x => x.text !== text).slice(-2), { id, text, kind, run }]);
+    setTimeout(() => setToasts(l => l.filter(x => x.id !== id)), kind === "error" ? 8000 : 5000);
+  }, []);
+  const fail = useCallback((e: unknown) => toast(explain(live.current.t, String(e)), "error"), [toast]);
+
+  const go = useCallback((next: View) => {
+    const at = (v: View) => VIEWS.findIndex(x => x.id === v);
+    setDir(at(next) >= at(live.current.page) ? 1 : -1);
+    setPage(next);
+  }, []);
+  const openChat = useCallback((id: string | null) => {
+    setChat(id);
+    if (id) go("messages");
+  }, [go]);
 
   // ── Backend events ──────────────────────────────────────────────────────
   useEffect(() => {
+    const tr: typeof t = (k, v) => live.current.t(k, v);
+    const friendName = (id: string) => live.current.friends.find(x => x.id === id)?.display_name;
+    const upsert = (m: Message) => setMessages(l => {
+      const i = l.findIndex(x => x.id === m.id && x.out === m.out && x.peer === m.peer);
+      return i < 0 ? [...l, m] : l.map((x, k) => (k === i ? m : x));
+    });
     const subs = [
       listen<Peer[]>("peers_changed", e => setPeers(e.payload)),
       listen<P2pStatus>("p2p_status", e => setP2p(e.payload)),
-      listen<string>("app_error", e => toast(e.payload)),
+      listen<LanStatus>("lan_status", e => setLan(e.payload)),
+      listen<Settings>("settings_changed", e => setSettings(e.payload)),
+      listen<string>("app_error", e => fail(e.payload)),
       listen<Friend[]>("friends_changed", e => setFriends(e.payload)),
-      listen<{ id: string; online: boolean }>("presence", e => setPresence(p => ({ ...p, [e.payload.id]: e.payload.online }))),
-      listen<FriendRequest>("friend_request", e => setFriendReqs(r => [...r, e.payload])),
+      listen<Presence>("presence", e => setPresence(p => ({ ...p, [e.payload.id]: e.payload }))),
+      listen<FriendRequest>("friend_request", e => setFriendReqs(r => [...r.filter(x => x.id !== e.payload.id), e.payload])),
       listen<string>("friend_request_closed", e => setFriendReqs(r => r.filter(x => x.id !== e.payload))),
       listen<{ id: string; accepted: boolean; name?: string; error?: string }>("friend_answer", ({ payload: a }) => {
-        setWaiting(w => { const n = new Set(w); n.delete(a.id); return n; });
-        const f = live.current.friends.find(x => x.id === a.id);
-        if (a.accepted) {
-          toast(tRef.current("friendAccepted", { name: f?.display_name ?? a.name ?? "" }), "success");
-          setPresence(p => ({ ...p, [a.id]: true }));
-        } else if (a.error) toast(tRef.current("friendUnreachable", { name: f?.display_name ?? "?" }), "info");
-        else toast(tRef.current("friendDeclined", { name: f?.display_name ?? "?" }), "info");
+        const name = friendName(a.id) ?? a.name ?? "?";
+        if (a.accepted) toast(tr("friendAccepted", { name }), "success");
+        else toast(tr(a.error ? "friendUnreachable" : "friendDeclined", { name }));
       }),
-      listen<string[]>("cli_send_files", e => setPending(e.payload)),
-      listen<IncomingRequest>("transfer_request", e => setRequests(r => [...r, e.payload])),
-      listen<{ id: string; direction: "send" | "receive"; peer: string; via: "lan" | "online"; file_name: string; file_count: number; total: number }>(
-        "transfer_started",
-        ({ payload: p }) =>
-          putTransfer({
-            id: p.id, direction: p.direction, peer: p.peer, via: p.via, name: p.file_name, count: p.file_count,
-            total: p.total, bytes: 0, speed: 0, samples: [], status: p.direction === "send" ? "waiting" : "active", at: Date.now(),
-          }),
-      ),
-      listen<{ id: string; bytes: number; total: number; speed: number }>("transfer_progress", ({ payload: p }) =>
-        patchTransfer(p.id, t => ({
-          ...t, status: "active", bytes: p.bytes, total: p.total, speed: p.speed,
-          samples: p.speed > 0 ? [...t.samples.slice(-39), p.speed] : t.samples,
-        })),
-      ),
-      listen<{ id: string; status: Transfer["status"]; error: string | null; path: string | null }>("transfer_finished", ({ payload: p }) => {
+      listen<Message>("message", ({ payload: m }) => {
+        upsert(m);
+        const l = live.current;
+        if (m.out || m.read) return;
+        if (l.page === "messages" && l.chat === m.peer && !document.hidden) return;
+        toast(`${friendName(m.peer) ?? m.name}: ${m.text.slice(0, 140)}`, "message", () => openChat(m.peer));
+      }),
+      listen<string>("messages_read", e => setMessages(l => l.map(m => (m.peer === e.payload && !m.read ? { ...m, read: true } : m)))),
+      listen<string[]>("cli_send_files", e => { setTray(x => ({ ...x, files: uniq(e.payload) })); go("send"); }),
+      listen<IncomingRequest>("transfer_request", e => setRequests(r => [...r.filter(x => x.id !== e.payload.id), e.payload])),
+      listen<StartedTransfer>("transfer_started", e => transfers.start(e.payload)),
+      listen<{ id: string; bytes: number; total: number; speed: number; route: Route }>("transfer_progress", e => transfers.progress(e.payload)),
+      listen<{ id: string }>("transfer_state", e => transfers.reconnecting(e.payload.id)),
+      listen<{ id: string; status: Status; error: string | null; path: string | null }>("transfer_finished", ({ payload: p }) => {
         const req = live.current.requests.find(r => r.id === p.id);
         setRequests(r => r.filter(x => x.id !== p.id));
-        if (req && p.status !== "rejected") toast(tRef.current("senderCancelled", { name: req.peer }), "info");
-        const t = xf.current.get(p.id);
-        if (!t) return;
-        const done: Transfer = { ...t, status: p.status, error: p.error ?? undefined, path: p.path ?? undefined, at: Date.now(), samples: [] };
-        putTransfer(done);
-        setHistory(h => [done, ...h]);
-        if (p.status === "failed") toast(p.error ?? tRef.current("transferFailed"));
-        setTimeout(() => dropTransfer(p.id), p.status === "done" ? 6000 : 10000);
+        if (req && p.status !== "rejected") toast(tr("senderCancelled", { name: req.peer }));
+        const error = p.error && explain(live.current.t, p.error);
+        const done = transfers.finish({ ...p, error });
+        if (!done) return;
+        if (p.status === "failed") toast(error || tr("failed"), "error");
+        else if (p.status === "rejected") toast(tr("friendDeclinedFiles", { name: done.peer }));
+        else if (p.status === "done" && live.current.page !== "activity")
+          toast(tr(done.direction === "send" ? "sentTo" : "receivedFrom", { file: done.name, name: done.peer }), "success", () => go("activity"));
       }),
     ];
 
     // Native file drops: find the device/friend under the cursor via data-drop.
     const targetAt = (pos: { x: number; y: number }) => {
       const r = window.devicePixelRatio || 1;
-      const el = document.elementFromPoint(pos.x / r, pos.y / r)?.closest("[data-drop]");
-      return el?.getAttribute("data-drop") ?? null;
+      return document.elementFromPoint(pos.x / r, pos.y / r)?.closest("[data-drop]")?.getAttribute("data-drop") ?? null;
     };
     const dnd = getCurrentWebview().onDragDropEvent(({ payload: e }) => {
       if (e.type === "enter" || e.type === "over") {
+        if (e.type === "enter" && live.current.page !== "friends") go("send");
         setDragging(true);
         setDropTarget(targetAt(e.position));
-      } else if (e.type === "drop") {
-        setDragging(false);
-        setDropTarget(null);
-        const target = targetAt(e.position);
-        if (e.paths.length) {
-          if (target) sendTo(target, e.paths);
-          else setPending(e.paths);
-        }
-      } else {
-        setDragging(false);
-        setDropTarget(null);
+        return;
       }
+      setDragging(false);
+      setDropTarget(null);
+      if (e.type !== "drop" || !e.paths.length) return;
+      const target = targetAt(e.position);
+      if (target) deliver(target, { files: e.paths, text: null }, null);
+      else { setTray(x => ({ ...x, files: uniq([...x.files, ...e.paths]) })); go("send"); }
     });
 
     let alive = true;
-    Promise.all([...subs, dnd]).then(() =>
-      api.ready().then(b => {
-        if (!alive) return;
-        setBoot(b);
-        setSettings(b.settings);
-        setPeers(b.peers);
-        setFriends(b.friends);
-        setP2p(b.p2p);
-        if (b.cli_files.length) setPending(b.cli_files);
-        if (b.lan_error) toast(b.lan_error);
-      }),
-    );
+    Promise.all([...subs, dnd]).then(() => api.ready()).then(b => {
+      if (!alive) return;
+      setBoot(b);
+      setSettings(b.settings);
+      setPeers(b.peers);
+      setFriends(b.friends);
+      setP2p(b.p2p);
+      setLan(b.lan);
+      setMessages(b.messages);
+      if (b.cli_files.length) setTray(x => ({ ...x, files: uniq(b.cli_files) }));
+      // Requests and transfers that began while no window was open (tray / Android background).
+      setRequests(r => [...r, ...b.requests.filter(x => !r.some(y => y.id === x.id))]);
+      setFriendReqs(r => [...r, ...b.friend_requests.filter(x => !r.some(y => y.id === x.id))]);
+      b.active.forEach(p => transfers.has(p.id) || transfers.start(p));
+      if (b.lan_error) fail(b.lan_error);
+    }).catch(fail);
+
+    // Tapped message notification on Android.
+    const takeChat = () => { const id = window.GigaNative?.takeChat?.(); if (id) openChat(id); };
+    takeChat();
+    window.addEventListener("gs-open-chat", takeChat);
+    const onHide = () => setAsleep(document.hidden);
+    document.addEventListener("visibilitychange", onHide);
     return () => {
       alive = false;
+      window.removeEventListener("gs-open-chat", takeChat);
+      document.removeEventListener("visibilitychange", onHide);
       [...subs, dnd].forEach(p => p.then(un => un()));
     };
   }, []);
 
-  const onlineMode = settings?.online_mode ?? false;
+  // Friends are only asked for while someone is looking.
+  const ready = !!p2p.friend_code;
   useEffect(() => {
-    if (!onlineMode || !p2p.friend_code) return;
-    api.checkPresence();
-    const t = setInterval(() => api.checkPresence(), 45000);
-    return () => clearInterval(t);
-  }, [onlineMode, p2p.friend_code, friends.length]);
+    if (!ready || asleep) return;
+    api.checkPresence().catch(() => {});
+    const x = setInterval(() => api.checkPresence().catch(() => {}), 45_000);
+    return () => clearInterval(x);
+  }, [ready, asleep, friends.length]);
+
+  // An open conversation counts as read.
+  const unreadHere = !!chat && page === "messages" && !asleep && messages.some(m => m.peer === chat && !m.read);
+  useEffect(() => { if (unreadHere && chat) api.markRead(chat).catch(() => {}); }, [unreadHere, chat]);
+  const unread = useMemo(() => messages.filter(m => !m.read && !m.out).length, [messages]);
 
   // ── Actions ─────────────────────────────────────────────────────────────
-  const sendTo = async (target: string, paths: string[]) => {
-    const [kind, id] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
+  const pickFiles = async (folder = false): Promise<string[]> => {
+    const sel = await openDialog({ multiple: true, directory: folder }).catch(e => { fail(e); return null; });
+    return sel ? (Array.isArray(sel) ? sel : [sel]) : [];
+  };
+
+  /** `from`: element the files fly off from. */
+  const deliver = async (target: string, what: Tray, from: Element | null | undefined) => {
+    const cut = target.indexOf(":");
+    const [kind, id] = [target.slice(0, cut), target.slice(cut + 1)];
+    const peer = live.current.peers.find(p => p.id === id);
+    fly(from, document.querySelector(`[data-drop="${CSS.escape(target)}"] .tile-ic`));
     try {
-      if (kind === "lan") {
-        const peer = live.current.peers.find(p => p.id === id);
-        if (!peer) throw tRef.current("deviceOffline");
-        await api.sendLan(peer, paths);
-      } else {
-        await api.sendOnline(id, paths);
+      if (kind === "lan" && !peer) throw "Device went offline";
+      const files = [...what.files];
+      if (what.text) {
+        const to = kind === "friend" ? id : peer?.quic_port ? peer.p2p_id : null;
+        // Older versions know no messages: they get the text as a file.
+        if (to) { await api.sendMessage(to, what.text); toast(live.current.t("textSent"), "success", () => openChat(to)); }
+        else files.push(await api.createTextFile(what.text));
       }
-      setPending([]);
+      setTray(EMPTY);
+      if (files.length) transfers.aim(kind === "lan" ? await api.sendLan(id, files) : await api.sendOnline(id, files), target);
     } catch (e) {
-      toast(String(e));
+      setTray(what);
+      fail(e);
     }
   };
 
-  const pickAndSend = async (target: string) => {
-    let paths = pending;
-    if (!paths.length) {
-      const sel = await openDialog({ multiple: true, directory: false });
-      paths = sel ? (Array.isArray(sel) ? sel : [sel]) : [];
-    }
-    if (paths.length) sendTo(target, paths);
+  const sendTo = async (target: string) => {
+    const from = document.querySelector("[data-tray]");
+    if (trayCount(tray)) return deliver(target, tray, from);
+    const files = await pickFiles();
+    if (files.length) deliver(target, { files, text: null }, from);
+  };
+
+  /** Files from a conversation: over the network when they are near, else over the internet. */
+  const sendToPerson = (id: string) => {
+    const near = peers.find(p => p.p2p_id === id);
+    return sendTo(near ? `lan:${near.id}` : `friend:${id}`);
   };
 
   const saveSettings = async (s: Settings) => {
-    try {
-      setSettings(await api.updateSettings(s));
-      return true;
-    } catch (e) {
-      toast(String(e));
-      return false;
-    }
+    try { setSettings(await api.updateSettings(s)); return true; } catch (e) { fail(e); return false; }
   };
-
-  const setMode = (online: boolean) => settings && settings.online_mode !== online && saveSettings({ ...settings, online_mode: online });
-
-  const respond = (req: IncomingRequest, accept: boolean) => {
-    api.respond(req.id, accept);
-    setRequests(r => r.filter(x => x.id !== req.id));
-  };
-
   const addFriend = async (code: string, name: string) => {
     try {
       const f = await api.addFriend(code, name);
-      setWaiting(w => new Set(w).add(f.id));
       toast(t("requestSent", { name: f.display_name }), "success");
       return true;
-    } catch (e) {
-      toast(String(e));
-      return false;
-    }
+    } catch (e) { fail(e); return false; }
   };
-
+  const answerTransfer = (r: IncomingRequest, accept: boolean, befriend?: boolean) => {
+    api.respond(r.id, accept).catch(fail);
+    setRequests(l => l.filter(x => x.id !== r.id));
+    if (befriend && r.peer_id) addFriend(r.peer_id, "");
+  };
   const answerFriend = (r: FriendRequest, accept: boolean) => {
-    api.respond(r.id, accept);
+    api.respond(r.id, accept).catch(fail);
     setFriendReqs(l => l.filter(x => x.id !== r.id));
     if (accept) toast(t("nowFriends", { name: r.name }), "success");
   };
+  const dropFriend = (f: Friend) => api.removeFriend(f.id).then(() => setFriends(l => l.filter(x => x.id !== f.id)));
 
-  const submitText = async () => {
-    if (!text.trim()) return;
-    try {
-      setPending([await api.createTextFile(text)]);
-      setText("");
-      setShowText(false);
-    } catch (e) {
-      toast(String(e));
-    }
-  };
+  if (!boot || !settings) return <div className="app loading" />;
 
-  if (!boot || !settings) return <div className="app" />;
-
-  const online = settings.online_mode;
   const isDesktop = !["android", "ios"].includes(boot.os);
-  const active = [...transfers.values()].sort((a, b) => b.at - a.at);
-  const running = active.filter(t => t.status === "active" || t.status === "waiting");
-  const req = requests[0];
-  const ip = boot.local_ips[0] ?? "offline";
+  const fresh = peers.filter(p => p.p2p_id && !friends.some(f => f.id === p.p2p_id));
+  const slide: Dir = compact ? { x: dir, y: 0 } : { x: 0, y: dir };
+
+  const content: Record<View, () => ReactNode> = {
+    send: () => (
+      <SendView tray={tray} onTray={setTray} peers={peers} friends={friends} presence={presence} lan={lan} isDesktop={isDesktop} hotspot={!!hotspot}
+        dropTarget={dropTarget} dragging={dragging} onSend={sendTo} onText={() => setShowText(true)}
+        onPickFiles={async folder => { const f = await pickFiles(folder); if (f.length) setTray(x => ({ ...x, files: uniq([...x.files, ...f]) })); }}
+        onAddFriend={p => addFriend(p.p2p_id!, p.name)} onScan={() => api.scanNow().catch(fail)} onHotspot={() => setShowHotspot(true)}
+        onAddHost={() => setShowHosts(true)} onFriends={() => setAdding(fresh.length ? "nearby" : "code")} />
+    ),
+    messages: () => (
+      <MessagesView messages={messages} friends={friends} peers={peers} presence={presence} chat={chat} onChat={setChat}
+        onSend={(id, text) => api.sendMessage(id, text).then(() => true, e => { fail(e); return false; })}
+        onFiles={sendToPerson} onAddFriend={() => setAdding(fresh.length ? "nearby" : "code")}
+        onDelete={id => api.deleteChat(id).then(() => { setChat(null); setMessages(l => l.filter(m => m.peer !== id)); }).catch(fail)} />
+    ),
+    friends: () => (
+      <FriendsView friends={friends} p2p={p2p} myName={settings.device_name} peers={peers} presence={presence} dropTarget={dropTarget}
+        onAdd={setAdding} onRemove={setRemoving} onSend={sendTo} onChat={openChat}
+        onAgain={f => dropFriend(f).then(() => addFriend(f.id, f.display_name)).catch(fail)}
+        onRename={(f, name) => {
+          if (!name || name === f.display_name) return;
+          api.renameFriend(f.id, name).then(() => setFriends(l => l.map(x => (x.id === f.id ? { ...x, display_name: name } : x)))).catch(fail);
+        }} />
+    ),
+    activity: () => <ActivityView onError={fail} isDesktop={isDesktop} />,
+  };
 
   return (
     <I18nProvider lang={lang}>
-    <div className="app">
-      <nav className="nav">
-        <div className="brand">
-          <img src="/icon.png" alt="" />
-          <span>Giga-Share<span className="dot">.</span></span>
-        </div>
-        <div className="seg">
-          <motion.span className="thumb" layout transition={{ type: "spring", damping: 22, stiffness: 300 }}
-            style={{ width: "calc(50% - 3px)", left: online ? "50%" : 3 }} />
-          <button aria-pressed={!online} onClick={() => setMode(false)}><Wifi />LAN</button>
-          <button aria-pressed={online} onClick={() => setMode(true)}><Globe />Online</button>
-        </div>
-        <div className="nav-right">
-          <div className="theme" role="radiogroup" aria-label="Theme">
-            {([["light", Sun], ["system", Monitor], ["dark", Moon]] as const).map(([th, Icon]) => (
-              <button key={th} role="radio" aria-checked={theme === th} title={t(th === "light" ? "themeLight" : th === "dark" ? "themeDark" : "themeSystem")} onClick={e => changeTheme(th, e.currentTarget)}><Icon /></button>
-            ))}
-          </div>
-          <button className="icon-btn" title={t("sendText")} onClick={() => setShowText(true)}><Type /></button>
-          <button className={`icon-btn ${showSettings ? "on" : ""}`} title={t("settings")} onClick={() => setShowSettings(true)}>
-            <SettingsIcon />
+      <div className={`app ${asleep ? "asleep" : ""} ${compact && page === "messages" && chat ? "in-chat" : ""}`}>
+        <header className="brand">
+          <img src="/icon.png" alt="" width={32} height={32} />
+          <span>Giga-Share</span>
+          <button className="icon-btn only-compact" aria-label={t("settings")} onClick={() => setShowSettings(true)}><SettingsIcon /></button>
+        </header>
+
+        <nav className="nav" aria-label={t("mainNav")}>
+          {VIEWS.map(v => (
+            <button key={v.id} className="nav-item" aria-current={page === v.id ? "page" : undefined}
+              onClick={() => { if (page === v.id && v.id === "messages") setChat(null); go(v.id); }}>
+              {page === v.id && <motion.span className="nav-bg" layoutId="nav-bg" transition={spring} />}
+              <span className="nav-ic"><v.icon /><NavBadge view={v.id} unread={unread} friendReqs={friendReqs.length} /></span>
+              <span className="nav-label">{t(v.label)}</span>
+            </button>
+          ))}
+          <button className="nav-item only-wide push" onClick={() => setShowSettings(true)}>
+            <span className="nav-ic"><SettingsIcon /></span><span className="nav-label">{t("settings")}</span>
           </button>
-        </div>
-      </nav>
+        </nav>
 
-      <main className="main">
-        <AnimatePresence mode="wait" initial={false}>
-        <motion.section key={online ? "online" : "lan"} className={`col ${online ? "col-scroll" : ""}`}
-          initial={{ opacity: 0, x: online ? 40 : -40, filter: "blur(6px)" }}
-          animate={{ opacity: 1, x: 0, filter: "blur(0px)" }}
-          exit={{ opacity: 0, x: online ? -40 : 40, filter: "blur(6px)" }}
-          transition={{ duration: 0.35, ease }}>
-          <AnimatePresence>
-            {pending.length > 0 && (
-              <motion.div className="pending" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }}>
-                <FileText />
-                <span className="ellipsis" style={{ flex: 1 }}>
-                  <b>{pending.length === 1 ? baseName(pending[0]) : t("itemsN", { n: pending.length })}</b>{" "}
-                  {t(online ? "readyPickFriend" : "readyPickDevice")}
-                </span>
-                <button className="icon-btn" title={t("discard")} onClick={() => setPending([])}><X /></button>
-              </motion.div>
-            )}
+        <div className="dock-slot">{page !== "activity" && <Dock onOpen={() => go("activity")} />}</div>
+
+        <footer className="me only-wide">
+          <Avatar id={p2p.friend_code ?? settings.device_name} name={settings.device_name} size={34} online={p2p.error ? false : p2p.online || lan.ips.length ? true : null} />
+          <span className="grow">
+            <b className="ellipsis">{settings.device_name}</b>
+            <small className="ellipsis">{p2p.online ? t("reachable") : lan.ips.length ? t("reachableLan") : t("offline")}</small>
+          </span>
+        </footer>
+
+        <main className="main">
+          <AnimatePresence initial={false} custom={slide}>
+            <motion.div key={page} className={`view view-${page}`} custom={slide} variants={view} initial="enter" animate="center" exit="exit">
+              {content[page]()}
+            </motion.div>
           </AnimatePresence>
+        </main>
 
-          {online ? (
-            <Friends
-              friends={friends}
-              p2p={p2p}
-              myName={settings.device_name}
-              nearby={peers}
-              presence={presence}
-              waiting={waiting}
-              dropTarget={dropTarget}
-              onPick={f => pickAndSend(`friend:${f.id}`)}
-              onAdd={addFriend}
-              onRemove={f => {
-                if (!confirm(t("confirmRemove", { name: f.display_name }))) return;
-                api.removeFriend(f.id).then(() => setFriends(l => l.filter(x => x.id !== f.id))).catch(e => toast(String(e)));
-              }}
-              onRename={(f, name) => {
-                if (!name.trim() || name === f.display_name) return;
-                api.renameFriend(f.id, name)
-                  .then(() => setFriends(l => l.map(x => (x.id === f.id ? { ...x, display_name: name.trim() } : x))))
-                  .catch(e => toast(String(e)));
-              }}
-            />
-          ) : (
+        <div className="toasts" role="status">
+          <AnimatePresence mode="popLayout">
+            {toasts.map(x => (
+              <motion.div key={x.id} className={`toast ${x.kind}`} layout initial={{ opacity: 0, y: 40, scale: 0.85 }} animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.85, transition: { duration: 0.16 } }} transition={spring}
+                drag="x" dragSnapToOrigin onDragEnd={(_, i) => { if (Math.abs(i.offset.x) > 90) setToasts(l => l.filter(y => y.id !== x.id)); }}>
+                {x.kind === "error" ? <AlertCircle /> : x.kind === "success" ? <CheckCircle2 /> : x.kind === "message" ? <MessageCircle /> : <Info />}
+                {x.run
+                  ? <button className="toast-txt" onClick={() => { x.run!(); setToasts(l => l.filter(y => y.id !== x.id)); }}>{x.text}</button>
+                  : <p className="toast-txt">{x.text}</p>}
+                <button className="toast-x" aria-label={t("close")} onClick={() => setToasts(l => l.filter(y => y.id !== x.id))}><X /></button>
+              </motion.div>
+            ))}
+          </AnimatePresence>
+        </div>
+
+        <TransferRequest req={requests[0]} more={requests.length - 1} onAnswer={answerTransfer} />
+        <FriendRequestDialog req={requests.length ? undefined : friendReqs[0]} onAnswer={answerFriend} />
+        <TextDialog open={showText} initial={tray.text ?? ""} onClose={() => setShowText(false)} onDone={text => { setTray(x => ({ ...x, text })); setShowText(false); }} />
+
+        <Modal open={!!removing} onClose={() => setRemoving(null)} label={t("remove")}>
+          {removing && (
             <>
-              <Radar peers={peers} myName={settings.device_name} myIp={`${ip}:${settings.port}`} dropTarget={dropTarget}
-                onPick={p => pickAndSend(`lan:${p.id}`)} />
-              <div className="card" style={{ flex: "none" }}>
-                <div className="card-head">
-                  <h2>{t("devices")}</h2>
-                  <span className="right">
-                    <button className={`btn btn-line btn-sm ${hotspot ? "live-btn" : ""}`} onClick={() => setShowHotspot(true)}>
-                      <Zap />{t(hotspot ? "directLinkOn" : "directLink")}
-                    </button>
-                  </span>
-                </div>
-                {peers.length === 0 ? (
-                  <div className="empty">
-                    {t("noDevices")}<br />
-                    {t("noDevicesOr")} <button className="btn btn-ghost btn-sm" style={{ display: "inline-flex" }} onClick={() => setShowHotspot(true)}>{t("directLink")}</button> {t("noDevicesEnd")}
-                  </div>
-                ) : (
-                  <div className="list">
-                    <AnimatePresence initial={false}>
-                    {peers.map((p, i) => (
-                      <motion.div key={p.id} layout {...stagger(i)} className={`row ${dropTarget === `lan:${p.id}` ? "over" : ""}`} data-drop={`lan:${p.id}`}>
-                        <span className="os"><OsIcon os={p.os_type} type={p.device_type} size={18} /></span>
-                        <span className="ellipsis">
-                          <b className="ellipsis">{p.name}</b>
-                          <small>{p.ip} · {p.os_type}</small>
-                        </span>
-                        <span className="acts">
-                          {p.p2p_id && (friends.some(f => f.id === p.p2p_id) ? (
-                            <span className="icon-btn" title={t("alreadyFriend")}><Check /></span>
-                          ) : (
-                            <button className="icon-btn" title={t("addAsFriend")} onClick={() => addFriend(p.p2p_id!, p.name)}><UserPlus /></button>
-                          ))}
-                          <button className="btn btn-primary btn-sm" onClick={() => pickAndSend(`lan:${p.id}`)}><Send />{t("send")}</button>
-                        </span>
-                      </motion.div>
-                    ))}
-                    </AnimatePresence>
-                  </div>
-                )}
+              <DialogHead lead={<Avatar id={removing.id} name={removing.display_name} size={48} />} title={t("confirmRemove", { name: removing.display_name })} sub={t("confirmRemoveSub")} />
+              <div className="btn-row end">
+                <button className="btn btn-line" onClick={() => setRemoving(null)}>{t("cancel")}</button>
+                <button className="btn btn-danger" onClick={() => { const f = removing; setRemoving(null); dropFriend(f).catch(fail); }}><Trash2 />{t("remove")}</button>
               </div>
             </>
           )}
-        </motion.section>
-        </AnimatePresence>
+        </Modal>
 
-        <section className="col col-scroll">
-          <ActiveTransfers list={active} />
-          <History items={history} onClear={() => setHistory([])} />
-        </section>
-      </main>
-
-      <footer className="foot">
-        <span className={boot.lan_error ? "live bad" : "live"}>{t(boot.lan_error ? "lanUnavailable" : "ready")}</span>
-        <span>{settings.device_name}</span>
-        <span>{ip}:{settings.port}</span>
-        <span>{online ? t(p2p.friend_code ? "p2pOnline" : "p2pConnecting") : t("lan")}</span>
-        {running.length > 0 && <span>{t("transfersN", { n: running.length })}</span>}
-        <span className="right">v{boot.version}</span>
-      </footer>
-
-      {/* Incoming request */}
-      <Modal open={!!req}>
-        {req && (
-          <>
-            <div className="dialog-head">
-              <div>
-                <p className="eyebrow" style={{ marginBottom: 8 }}>{t("incoming")} · <b>{req.via === "online" ? "P2P" : "LAN"}</b></p>
-                <h3>{req.peer}</h3>
-                <p className="sub">{t("wantsToSend", { n: req.file_count, size: formatBytes(req.total_size) })}</p>
-              </div>
-            </div>
-            {!req.known && <span className="tag warn">{t("notFriend")}</span>}
-            <ul className="files">
-              {req.files.map(f => <li key={f}><span className="ellipsis">{f}</span></li>)}
-              {req.file_count > req.files.length && <li className="muted">{t("moreN", { n: req.file_count - req.files.length })}</li>}
-            </ul>
-            <div className="dialog-actions">
-              <button className="btn btn-line" onClick={() => respond(req, false)}>{t("decline")}</button>
-              {!req.known && req.peer_id && (
-                <button className="btn btn-line" onClick={() => { respond(req, true); addFriend(req.peer_id!, ""); }}><UserPlus />{t("acceptAdd")}</button>
-              )}
-              <button className="btn btn-primary" onClick={() => respond(req, true)}>{t("accept")}</button>
-            </div>
-          </>
-        )}
-      </Modal>
-
-      {/* Send text */}
-      <Modal open={showText} onClose={() => setShowText(false)}>
-        <div className="dialog-head">
-          <div>
-            <h3>{t("sendText")}</h3>
-            <p className="sub">{t("sendTextSub")}</p>
-          </div>
-          <button className="icon-btn" onClick={() => setShowText(false)}><X /></button>
-        </div>
-        <textarea className="input" rows={6} autoFocus value={text} placeholder={t("typeOrPaste")}
-          onChange={e => setText(e.target.value)}
-          onKeyDown={e => e.key === "Enter" && (e.ctrlKey || e.metaKey) && submitText()} />
-        <div className="dialog-actions">
-          <span className="eyebrow" style={{ marginRight: "auto", alignSelf: "center" }}>Ctrl + Enter</span>
-          <button className="btn btn-primary" disabled={!text.trim()} onClick={submitText}>{t("chooseRecipient")}</button>
-        </div>
-      </Modal>
-
-      {/* Friend request */}
-      <Modal open={!req && friendReqs.length > 0}>
-        {friendReqs[0] && (
-          <>
-            <div className="dialog-head" style={{ alignItems: "center" }}>
-              <motion.div initial={{ scale: 0.4, rotate: -20 }} animate={{ scale: 1, rotate: 0 }} transition={{ type: "spring", damping: 10 }}>
-                <Avatar id={friendReqs[0].from} name={friendReqs[0].name} size={56} />
-              </motion.div>
-              <div>
-                <p className="eyebrow" style={{ marginBottom: 6 }}><b>{t("friendRequest")}</b></p>
-                <h3>{friendReqs[0].name}</h3>
-                <p className="sub">{t("friendRequestText")}</p>
-              </div>
-            </div>
-            <div className="dialog-actions">
-              <button className="btn btn-line" onClick={() => answerFriend(friendReqs[0], false)}>{t("decline")}</button>
-              <button className="btn btn-primary" onClick={() => answerFriend(friendReqs[0], true)}><UserPlus />{t("accept")}</button>
-            </div>
-          </>
-        )}
-      </Modal>
-
-      <HotspotDialog open={showHotspot} isDesktop={isDesktop} info={hotspot} onInfo={setHotspot}
-        onClose={() => setShowHotspot(false)} onError={e => toast(e)} />
-
-      <SettingsSheet open={showSettings} settings={settings} isDesktop={isDesktop} version={boot.version}
-        onClose={() => setShowSettings(false)} onSave={saveSettings} langSetting={langSetting} onLang={changeLang} />
-
-      <AnimatePresence>
-        {dragging && (
-          <motion.div className="drop-overlay" initial={{ opacity: 0 }} animate={{ opacity: dropTarget ? 0.35 : 1 }} exit={{ opacity: 0 }}>
-            <div>
-              <b>{t("dropToShare")}</b>
-              <span>{t(online ? "dropOnFriend" : "dropOnDevice")}</span>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <div className="toasts">
-        <AnimatePresence>
-          {toasts.map(t => (
-            <motion.div key={t.id} className={`toast ${t.kind}`} layout
-              initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, x: 40 }}>
-              {t.kind === "error" ? <AlertCircle /> : t.kind === "success" ? <CheckCircle2 /> : <Info />}
-              <p>{t.text}</p>
-              <button onClick={() => setToasts(l => l.filter(x => x.id !== t.id))}><X size={14} /></button>
-            </motion.div>
-          ))}
-        </AnimatePresence>
+        <AddFriendDialog tab={adding} onTab={setAdding} code={p2p.friend_code ?? ""} nearby={fresh}
+          onAdd={async (c, n) => { const ok = await addFriend(c, n); if (ok) setAdding(null); return ok; }} />
+        <HotspotDialog open={showHotspot} isDesktop={isDesktop} info={hotspot} onInfo={setHotspot} onClose={() => setShowHotspot(false)} onError={fail} />
+        <SettingsSheet open={showSettings} settings={settings} isDesktop={isDesktop} version={boot.version}
+          onClose={() => setShowSettings(false)} onSave={saveSettings} langSetting={langSetting} onLang={l => { setLangSetting(l); store.set("gs-lang", l); }}
+          theme={theme} onTheme={changeTheme} onCheckUpdate={() => updater.check(true)} onHosts={() => { setShowSettings(false); setShowHosts(true); }} />
+        <AddHostDialog open={showHosts} myIp={lan.ips[0]} hosts={settings.lan_hosts} onClose={() => setShowHosts(false)} onSave={lan_hosts => saveSettings({ ...settings, lan_hosts })} />
+        <UpdateDialog u={updater} kind={boot.update_kind} />
       </div>
-    </div>
     </I18nProvider>
+  );
+}
+
+function NavBadge({ view: v, unread, friendReqs }: { view: View; unread: number; friendReqs: number }) {
+  const running = useRunningCount();
+  const n = v === "messages" ? unread : v === "friends" ? friendReqs : v === "activity" ? running : 0;
+  return <AnimatePresence>{n > 0 && <motion.i key="b" className="badge" {...swap}><motion.span key={n} initial={{ y: -10, opacity: 0 }} animate={{ y: 0, opacity: 1 }}>{n > 99 ? "99+" : n}</motion.span></motion.i>}</AnimatePresence>;
+}
+
+/** Running transfers at a glance on every other page. Has its own place in the layout, so it covers nothing. */
+function Dock({ onOpen }: { onOpen: () => void }) {
+  const { t } = useT();
+  const active = useActive();
+  const run = active.filter(isRunning);
+  const last = active[0];
+  const total = run.reduce((n, x) => n + x.total, 0), bytes = run.reduce((n, x) => n + x.bytes, 0), speed = run.reduce((n, x) => n + x.speed, 0);
+  const pct = run.length ? (total ? Math.floor((bytes / total) * 100) : 0) : 101;
+  const show = run.length > 0 || last?.status === "done";
+  return (
+    <AnimatePresence>
+      {show && last && (
+        <motion.button className="dock" onClick={onOpen} initial={{ opacity: 0, y: 30, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 20, scale: 0.92, transition: { duration: 0.18 } }} transition={spring}
+          aria-label={t("openActivity")}>
+          <span className="dock-ic">
+            <Ring percent={pct} />
+            <AnimatePresence mode="popLayout" initial={false}>
+              <motion.span key={run.length ? last.direction : "done"} {...swap}>{!run.length ? <Check /> : last.direction === "send" ? <ArrowUpRight /> : <ArrowDownLeft />}</motion.span>
+            </AnimatePresence>
+          </span>
+          <span className="grow">
+            <b className="ellipsis">{run.length > 1 ? t("transfersN", { n: run.length }) : last.name}</b>
+            <small className="ellipsis">{!run.length ? t("done") : speed > 0 ? `${pct} % · ${formatSpeed(speed)}` : t(last.status === "reconnecting" ? "reconnecting" : last.direction === "send" ? "waitingAccept" : "connecting")}</small>
+          </span>
+        </motion.button>
+      )}
+    </AnimatePresence>
+  );
+}
+
+function TextDialog({ open, initial, onClose, onDone }: { open: boolean; initial: string; onClose: () => void; onDone: (text: string) => void }) {
+  const { t } = useT();
+  const [text, setText] = useState("");
+  useEffect(() => { if (open) setText(initial); }, [open]);
+  const done = () => text.trim() && onDone(text.trim());
+  return (
+    <Modal open={open} onClose={onClose} label={t("text")}>
+      <DialogHead title={t("sendText")} sub={t("sendTextSub")} onClose={onClose} />
+      <textarea className="input" rows={6} autoFocus value={text} placeholder={t("typeOrPaste")} aria-label={t("text")} maxLength={8000}
+        onChange={e => setText(e.target.value)} onKeyDown={e => e.key === "Enter" && (e.ctrlKey || e.metaKey) && done()} />
+      <motion.div className="btn-row end" {...item(1)}>
+        <button className="btn btn-primary" disabled={!text.trim()} onClick={done}>{t("chooseRecipient")}</button>
+      </motion.div>
+    </Modal>
   );
 }

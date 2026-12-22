@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { QRCodeSVG } from "qrcode.react";
-import { X, Zap, Loader2, Wifi } from "lucide-react";
+import { Zap, Loader2, Wifi, KeyRound } from "lucide-react";
 import { api, type HotspotInfo } from "../lib/api";
-import { Modal } from "./Modal";
+import { item, spring } from "../lib/motion";
+import { DialogHead, Modal } from "./Modal";
+import { Sonar } from "./Sonar";
 import { useT } from "../lib/i18n";
 
 interface Props {
@@ -14,6 +16,9 @@ interface Props {
   onClose: () => void;
   onError: (e: string) => void;
 }
+
+/** Characters with a meaning in `WIFI:` codes have to be escaped. */
+const esc = (s: string) => s.replace(/([\\;,:"])/g, "\\$1");
 
 /** Direct link: this computer opens a Wi-Fi hotspot, the other device joins via QR. */
 export function HotspotDialog({ open, isDesktop, info, onInfo, onClose, onError }: Props) {
@@ -31,44 +36,30 @@ export function HotspotDialog({ open, isDesktop, info, onInfo, onClose, onError 
     onInfo(null);
     setBusy(false);
   };
+  const morph = { initial: { opacity: 0, scale: 0.9 }, animate: { opacity: 1, scale: 1 }, exit: { opacity: 0, scale: 0.9, transition: { duration: 0.15 } }, transition: spring };
 
   return (
-    <Modal open={open} onClose={onClose}>
-      <div className="dialog-head">
-        <div>
-          <p className="eyebrow" style={{ marginBottom: 8 }}><b>{t("directLink")}</b> · {t("noWifiNeeded")}</p>
-          <h3>{t("directTitle")}</h3>
-          <p className="sub">{t("directSub")}</p>
-        </div>
-        <button className="icon-btn" onClick={onClose}><X /></button>
-      </div>
-      <AnimatePresence mode="wait">
+    <Modal open={open} onClose={onClose} label={t("directLink")}>
+      <DialogHead title={t("directTitle")} sub={t(isDesktop ? "directSub" : "directSubPhone")} onClose={onClose} />
+      <AnimatePresence mode="popLayout" initial={false}>
         {!isDesktop ? (
-          <motion.div key="mobile" className="steps" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-            <p><b>1</b> {t("directStep1")}</p>
-            <p><b>2</b> {t("directStep2")}</p>
-            <p><b>3</b> {t("directStep3")}</p>
-          </motion.div>
+          <motion.ol key="mobile" className="steps">
+            {(["directStep1", "directStep2", "directStep3"] as const).map((k, i) => <motion.li key={k} {...item(i)}><b>{i + 1}</b>{t(k)}</motion.li>)}
+          </motion.ol>
         ) : info ? (
-          <motion.div key="on" style={{ display: "grid", gap: 14, justifyItems: "center" }}
-            initial={{ opacity: 0, scale: 0.94 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.94 }}>
-            <div className="qr live-ring"><QRCodeSVG value={`WIFI:T:WPA;S:${info.ssid};P:${info.password};;`} size={200} level="M" /></div>
+          <motion.div key="on" className="qr-view" {...morph}>
+            <div className="qr"><QRCodeSVG value={`WIFI:T:WPA;S:${esc(info.ssid)};P:${esc(info.password)};;`} size={200} level="M" /></div>
             <div className="wifi-creds mono">
-              <span><Wifi size={14} />{info.ssid}</span>
-              <span>{info.password}</span>
+              <span><Wifi />{info.ssid}</span>
+              <span><KeyRound />{info.password}</span>
             </div>
-            <p className="muted" style={{ fontSize: 13, textAlign: "center" }}>
-              {t("directScan")}
-            </p>
-            <button className="btn btn-danger" disabled={busy} onClick={stop}>{busy ? <Loader2 className="spin" /> : null}{t("directStop")}</button>
+            <p>{t("directScan")}</p>
+            <button className="btn btn-danger" disabled={busy} onClick={stop}>{busy && <Loader2 className="spin" />}{t("directStop")}</button>
           </motion.div>
         ) : (
-          <motion.div key="off" style={{ display: "grid", justifyItems: "center", gap: 16, padding: "10px 0" }}
-            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-            <div className="empty-art big pulse"><Zap /></div>
-            <button className="btn btn-primary" disabled={busy} onClick={start}>
-              {busy ? <Loader2 className="spin" /> : <Zap />}{t("directStart")}
-            </button>
+          <motion.div key="off" className="qr-view" {...morph}>
+            <Sonar active={busy}><Zap /></Sonar>
+            <button className="btn btn-primary" disabled={busy} onClick={start}>{busy ? <Loader2 className="spin" /> : <Zap />}{t("directStart")}</button>
           </motion.div>
         )}
       </AnimatePresence>

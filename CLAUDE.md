@@ -6,15 +6,26 @@ Cross-platform file sharing app. Tauri v2 (Rust + React). Targets Windows (.exe)
 
 Backend rewritten from scratch 2026-10-15 (the old `src-tauri/` was never committed and was lost).
 
-- **Discovery**: UDP broadcast on port 52525, every 2s. Hello `GIGASHARE_V3:{instance_id}|{name}|{device_type}|{port}|{os_type}|{p2p_id}` (p2p_id optional; enables one-tap "add friend" for nearby devices), bye `GIGASHARE_BYE:{instance_id}` on exit. Peers expire after 7s. Self-filter by per-process instance id.
-- **Transfer protocol** (`protocol.rs`, shared by LAN + Online): `GSH3` + u32-len JSON manifest → receiver u8 decision → u32-len JSON resume offsets → raw file bytes → receiver u8 final ack. `.part` files resume. Remote names sanitized (no `..`, absolute, Windows-reserved). Not compatible with pre-0.2 builds.
-- **LAN**: TCP on port 52526 (configurable).
-- **Online**: iroh 1.x QUIC, ALPNs `giga-share/3` (files), `giga-share/friend/1` (mutual friend request: `{name}` → user prompt → `{accepted,name}`), `giga-share/ping/1` (presence probe), one `Router`/`Endpoint` for the app lifetime (in `AppState.router`). Secret key in `<config>/p2p.key`. Unknown senders allowed but always prompted.
-- **Frontend**: React + framer-motion + lucide-react. Design tokens copied from the website (`docs/index.html`): Geist / Geist Mono (bundled via @fontsource), paper/ink palette, blue accent, light/dark/system theme.
+- **Discovery** (`discovery.rs`): UDP 52525 every 2 s. Hello `GIGASHARE_V3:{instance_id}|{name}|{device_type}|{port}|{os_type}|{p2p_id}` (unchanged since 1.0), extra packet `GIGASHARE_X1:{instance_id}|{quic_port}` (1.2+, enables encrypted LAN transfers), bye `GIGASHARE_BYE:{instance_id}`. Sent as subnet broadcast + multicast 239.255.52.52 + directly to known peers and `settings.lan_hosts`; a hello is answered directly, so one working direction is enough. While nobody is found, or on `scan_now`, the /24 is swept by unicast. Peers expire after 14 s. `LanStatus {ips, blocked, vpn}` (event `lan_status`) tells the UI why nothing is found.
+- **Android 17 local network permission**: with `targetSdk 37` all LAN traffic is blocked until the runtime permission `ACCESS_LOCAL_NETWORK` is granted; `MainActivity` asks for it at start, Settings and the Send page offer it again.
+- **Transfer protocol** (`protocol.rs`, shared by LAN + Online): v4 magic `GSH4`, v3 `GSH3` still spoken with 1.0/1.1. u32-len JSON manifest → receiver u8 decision → u32-len JSON resume offsets (v4: with a BLAKE3 prefix hash, so a foreign `.part` is never continued) → raw file bytes (v4: BLAKE3 hash per file) → receiver u8 final ack. Remote names sanitized (no `..`, absolute, Windows-reserved).
+- **LAN** (`transfer.rs`): encrypted over iroh/QUIC directly to the peer's address when it announced `p2p_id` + `quic_port`; otherwise plain TCP on port 52526 (configurable) for older versions, refused with `lan_encrypted_only`.
+- **Online** (`p2p.rs`): iroh 1.x QUIC, ALPNs `giga-share/4` + `/3` (files), `giga-share/friend/1` (mutual friend request), `giga-share/ping/2` + `/1` (presence), `giga-share/msg/1` (messages); one `Router`/`Endpoint` for the app lifetime. Dropped connections reconnect and resume by themselves (`transfer_state`). `friends_only` (default on): strangers can only send a friend request. `upkeep` (60 s) delivers queued messages and friend requests. Secret key in `<config>/p2p.key` (owner-only, excluded from Android backup).
+- **Messages** (`messages.rs`): end-to-end encrypted text (max 16 KiB) between friends or nearby devices, stored in `<config>/messages.json` (max 3000), states `queued`/`sent`/`refused`, queued while the other side is offline. Text to a pre-1.2 device goes as a `.txt` file.
+- **Frontend**: React + framer-motion + lucide-react. `App.tsx` = shell (sidebar from 760 px, bottom bar below; icon rail 760–979 px), `views/{Send,Messages,Friends,Activity}View.tsx`, dialogs in `components/`. `lib/motion.ts` holds every spring/variant and the `fly()` file animation, `lib/transfers.ts` is an external store so progress events re-render only the rows that show them, `lib/native.ts` reads Android permission state. Tokens and all CSS in `styles.css` (Geist, paper/ink, one blue, light/dark/system). CSP is strict (`tauri.conf.json`): no inline scripts besides the hashed theme script.
+- **Apple / AirDrop**: not supported. Real AirDrop needs Apple's AWDL Wi-Fi link (OpenDrop/OWL need Linux + monitor-mode Wi-Fi; Windows/Android have no AWDL; Google's Pixel interop is closed source). A browser-based substitute was built in 1.1 and removed again at the user's request: only real AirDrop is wanted.
 - **Direct link** (`hotspot.rs`): desktop opens a Wi-Fi hotspot (Linux `nmcli device wifi hotspot`, Windows WinRT tethering via PowerShell); phone joins via `WIFI:` QR, then normal LAN transfer. Stopped on exit.
-- **i18n**: `src/lib/i18n.tsx`, en/de/tr, default = first supported `navigator.languages`, override in Settings (`localStorage gs-lang`). Backend notifications localized via `set_language` + `desktop::text`. Backend error strings are English.
+- **In-app updates** (`src/lib/update.ts`, `UpdateDialog.tsx`): checks GitHub `releases/latest` 5 s after start and every 6 h; any release whose version differs from the installed one is the update (no semver compare, updater `allowDowngrades`: 1.0.0 replaced the 2.0.x previews) (Settings → Updates: manual check, auto switch; Later = 24 h, Skip = until a newer version). `Bootstrap.update_kind`: `nsis` / `appimage` install via `tauri-plugin-updater` (signed `latest.json`, pubkey in `tauri.conf.json`, private key `~/.tauri/giga-share.key`, CI secret `TAURI_SIGNING_PRIVATE_KEY`); `android` downloads the release APK in `MainActivity` (cache/updates, deleted on start and after the installer returns); `manual` (portable, deb, rpm) opens the release page. `build-all.sh` writes `dist-apps/latest.json`; upload it with the release (tag `v{version}`). APKs must always be signed with the same keystore: since 1.1.0 the release keystore `~/.android/giga-share-release.p12` (alias `gigashare`, password in `giga-share-release.pass`; CI secrets `ANDROID_KEYSTORE_B64` / `ANDROID_KEY_PASS`). 1.0 was signed with a Linux debug keystore that is lost, and the updater key was replaced in 1.1.0 too, so 1.0 installs had to update by hand once; `build-all.sh` sets the Android versionCode to minutes since 2020 so it always rises. Update errors show the real message plus a "download page" fallback; downloads retry 3×.
+- **Idle / background**: closing the desktop window destroys the webview (`RunEvent::ExitRequested` prevented in `lib.rs`, `desktop::keep_running`); the tray recreates it (`desktop::show_main`). Tray-only ≈ 75 MB PSS on Linux vs 160 MB with a hidden webview. Open requests and running transfers live in `AppState.requests/active` and come back via `frontend_ready`. An incoming request opens the window on desktop.
+- **Android background** (`src-tauri/src/android.rs` ⇄ `GigaNotify.kt` via JNI): setting `minimize_to_tray` = "Receive in the background" runs `GigaService` (foreground service, type connectedDevice, multicast lock) so the Rust receiver keeps running after the app is swiped away. Notifications: request with Accept/Decline (`nativeRespond`), progress with Cancel (`nativeCancel`), done/failed; wake + Wi-Fi lock while transferring. A new activity in a surviving process calls `nativeEnsureWindow` to get a webview again.
+- **Auto-accept**: `auto_accept_lan` / `auto_accept_online` (online: friends only); old `auto_accept` migrates into both.
+- **Friends on phones**: rename/remove are hidden inline below 560 px (`hide-sm`); a ⋮ button (`show-sm`) opens an options dialog instead.
+- **Back / overlays** (`src/lib/back.ts`): every Modal/sheet registers with `useBackClose`; MainActivity's back callback calls `window.__nativeBack()` (closes the newest overlay, else the app leaves). Everything behind the newest overlay gets `inert`. `Modal` portals into `<body>`: rendered inside a page (Friends → Add friend) it used to go inert with the page and be clipped by the column's transform (1.0 bug: add-friend dialog did not react).
+- **Android shell**: edge-to-edge; `MainActivity.onWebViewCreate` adds `window.GigaNative` (insets, status-bar icon color per theme, update download), forwards system-bar/cut-out insets as `--native-inset-*` (CSS uses `--safe-*`), shrinks the WebView above the keyboard. Theme-colored window background in `values(-night)/colors.xml`.
+- **Theme switch**: circular View-Transition reveal only on Chromium engines (WebView2, Android WebView); WebKitGTK crashed on it and gets a colour fade. Theme applied before first paint by an inline script in `index.html`.
+- **i18n**: `src/lib/i18n.tsx`, one table `key: [en, de, tr]`, plurals `{n|one|many}`, `explain()` translates known backend errors by pattern (keep in sync with the Rust strings); default = first supported `navigator.languages`, override in Settings (`localStorage gs-lang`). Backend notifications localized via `set_language` + `desktop::text`. Backend error strings are English.
 - **Linux/NVIDIA**: `WEBKIT_DISABLE_DMABUF_RENDERER=1` set at startup when `/proc/driver/nvidia` exists (animations froze otherwise). Radar sweep is rAF-driven SVG, not CSS.
-- **Events** (backend → UI): `peers_changed`, `p2p_status`, `transfer_request`, `transfer_started`, `transfer_progress` (bytes, total, speed), `transfer_finished` (status done/rejected/failed/cancelled), `cli_send_files`, `app_error`, `friends_changed`, `friend_request`, `friend_request_closed`, `friend_answer`, `presence`. `frontend_ready` returns all initial state in one call.
+- **Events** (backend → UI): `peers_changed`, `lan_status`, `p2p_status`, `message`, `messages_read`, `transfer_state`, `transfer_request`, `transfer_started`, `transfer_progress` (bytes, total, speed), `transfer_finished` (status done/rejected/failed/cancelled), `cli_send_files`, `app_error`, `friends_changed`, `friend_request`, `friend_request_closed`, `friend_answer`, `presence`. `frontend_ready` returns all initial state in one call.
 
 ## Key Modules (src-tauri/src)
 
@@ -24,9 +35,10 @@ Backend rewritten from scratch 2026-10-15 (the old `src-tauri/` was never commit
 - `protocol.rs` — transfer protocol, progress, speed limiter, cancel (`CancellationToken`)
 - `transfer.rs` — TCP server/client
 - `p2p.rs` — iroh endpoint, protocol handler, online send
+- `messages.rs` — chat storage, sending, queue
 - `friends.rs` — friend code encode/decode
 - `desktop.rs` — tray, close-to-tray, single instance + `--send`/file args, notifications, context menu (Nemo/Dolphin/Nautilus on Linux, SendTo on Windows)
-- `commands.rs` — Tauri commands; Android `content://` resolution via tauri-plugin-fs
+- `commands.rs` — Tauri commands; Android `content://` resolution via tauri-plugin-fs, real file names via `android::display_name` (ContentResolver DISPLAY_NAME)
 
 ## Linux integration
 
@@ -40,11 +52,12 @@ Backend rewritten from scratch 2026-10-15 (the old `src-tauri/` was never commit
 
 - **Linux**: `npx tauri build` → `src-tauri/target/release/bundle/{deb,rpm,appimage}/`
 - **Windows**: `npx tauri build` → `src-tauri/target/release/bundle/nsis/`
-- **All from Linux**: `./build-all.sh [linux|windows|android]` → `dist-apps/`. Windows = MinGW cross-compile (`x86_64-pc-windows-gnu`, NSIS only; MSI needs a Windows host/CI). Android signed with `GIGASHARE_KEYSTORE`/`_KEY_ALIAS`/`_KEY_PASS` or the debug keystore.
+- **All from Linux**: `./build-all.sh [linux|windows|android]` → `dist-apps/`. Windows = MinGW cross-compile (`x86_64-pc-windows-gnu`, NSIS only; MSI needs a Windows host/CI). Android signed with `GIGASHARE_KEYSTORE`/`_KEY_ALIAS`/`_KEY_PASS`, default the release keystore above.
 - **Android**: `src-tauri/gen/android` is committed-worthy: `MainActivity.kt` holds the share intent (copies to `cache/shared/`, appends `inbox.txt`, polled by `desktop::watch_share_inbox`) and a WifiManager MulticastLock (needed to receive discovery broadcasts). Permissions in `AndroidManifest.xml`. SDK at `~/Android/Sdk`, NDK 27.
 - **APK signing**: Must use `zipalign` + `apksigner` (not `jarsigner`) for Android 7+
 - **Tests**: `cargo test --manifest-path src-tauri/Cargo.toml`
-- **CI**: `.github/workflows/build-all.yml` (Linux + Windows)
+- **Two instances on one PC** (debug builds only): set `GIGASHARE_CONFIG_DIR` and `GIGASHARE_DISCOVERY_PORT` per instance, give each its own port and put `ip:discovery_port` of the other into `lan_hosts`. With `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=N` Playwright can drive them. Such instances never touch the Send To entry.
+- **CI / releases**: `.github/workflows/build-all.yml`: pushing tag `v{version}` builds Windows (NSIS, MSI, portable), Linux (deb, rpm, AppImage) and Android (signed APK), writes `latest.json` and uploads everything to that GitHub release. Mark it latest afterwards (`gh release edit vX --latest`).
 
 ## Friend Code Format
 
@@ -116,3 +129,9 @@ Bugs found and fixed during initial review:
 - GitHub Actions CI: `.github/workflows/build-all.yml` for Linux/macOS/Android/Windows
 - `apksigner.bat` on Windows: call via `cmd /c` with full `.bat` path
 - `android_utils.rs`: JNI content URI resolver + Android model detection
+
+## Bug History (1.2.0, 2026-12-22)
+
+- **Devices not found on Android 17**: missing `ACCESS_LOCAL_NETWORK` (see above). Elsewhere: VPNs that block the LAN (now shown in the UI) and routers that drop broadcasts (multicast, direct replies, sweep, manual address).
+- **Android background**: `GigaNotify.post` is called only from Rust by name; keep rules in `proguard-rules.pro` must cover every such method.
+- `.part` files of another sender with the same file name were continued (corrupt result); LAN transfers were unencrypted; `csp` was null; port scanners caused "failed" notifications.

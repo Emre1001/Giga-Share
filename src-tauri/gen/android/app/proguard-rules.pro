@@ -19,3 +19,12 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Called from Rust by name (src-tauri/src/android.rs). R8 sees no caller and would remove or rename it,
+# and with it the background service and every notification.
+-keep class io.github.emre1001.gigashare.GigaNotify { *; }
+# window.GigaNative
+-keepclassmembers class io.github.emre1001.gigashare.** {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepattributes JavascriptInterface,RuntimeVisibleAnnotations

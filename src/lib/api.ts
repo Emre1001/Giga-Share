@@ -4,8 +4,11 @@ export interface Settings {
   device_name: string;
   download_path: string;
   port: number;
-  auto_accept: boolean;
-  online_mode: boolean;
+  auto_accept_lan: boolean;
+  auto_accept_online: boolean;
+  friends_only: boolean;
+  lan_encrypted_only: boolean;
+  lan_hosts: string[];
   speed_limit_lan_mbps: number;
   speed_limit_online_mbps: number;
   minimize_to_tray: boolean;
@@ -20,39 +23,74 @@ export interface Peer {
   device_type: string;
   os_type: string;
   p2p_id: string | null;
+  quic_port: number | null;
 }
+/** Transfers to this device are encrypted (Giga-Share 1.2 and later). */
+export const isSecure = (p: Peer) => !!p.p2p_id && !!p.quic_port;
 
 export interface Friend {
   id: string;
   display_name: string;
   added_at: number;
+  link: "ok" | "pending" | "declined";
 }
 
 export interface P2pStatus {
   friend_code: string | null;
   error: string | null;
+  /** Reachable from the internet. */
+  online: boolean;
 }
 
-export interface Bootstrap {
-  settings: Settings;
-  peers: Peer[];
-  friends: Friend[];
-  p2p: P2pStatus;
-  lan_error: string | null;
-  local_ips: string[];
-  os: string;
-  version: string;
-  cli_files: string[];
+export interface LanStatus {
+  ips: string[];
+  /** The system refuses our packets (missing permission, VPN lockdown, firewall). */
+  blocked: boolean;
+  vpn: boolean;
 }
 
+export interface Message {
+  id: string;
+  /** P2P id of the other side. */
+  peer: string;
+  name: string;
+  out: boolean;
+  text: string;
+  at: number;
+  read: boolean;
+  delivery: "queued" | "sent" | "refused";
+}
+
+export interface Presence {
+  id: string;
+  online: boolean;
+  route: Route;
+  rtt: number | null;
+}
+
+export type Route = "direct" | "relay" | null;
+export type UpdateKind = "nsis" | "appimage" | "android" | "manual";
 export type Via = "lan" | "online";
-export type Status = "waiting" | "active" | "done" | "failed" | "cancelled" | "rejected";
+export type Status = "waiting" | "active" | "reconnecting" | "done" | "failed" | "cancelled" | "rejected";
+
+export interface StartedTransfer {
+  id: string;
+  direction: "send" | "receive";
+  peer: string;
+  via: Via;
+  secure: boolean;
+  file_name: string;
+  file_count: number;
+  total: number;
+}
 
 export interface Transfer {
   id: string;
   direction: "send" | "receive";
   peer: string;
   via: Via;
+  secure?: boolean;
+  route?: Route;
   name: string;
   count: number;
   total: number;
@@ -70,6 +108,7 @@ export interface IncomingRequest {
   peer: string;
   via: Via;
   known: boolean;
+  secure: boolean;
   peer_id: string | null;
   file_count: number;
   total_size: number;
@@ -87,19 +126,42 @@ export interface HotspotInfo {
   password: string;
 }
 
+export interface Bootstrap {
+  settings: Settings;
+  peers: Peer[];
+  friends: Friend[];
+  p2p: P2pStatus;
+  lan_error: string | null;
+  lan: LanStatus;
+  messages: Message[];
+  friend_requests: FriendRequest[];
+  os: string;
+  version: string;
+  cli_files: string[];
+  update_kind: UpdateKind;
+  requests: IncomingRequest[];
+  active: StartedTransfer[];
+}
+
 export const api = {
   ready: () => invoke<Bootstrap>("frontend_ready"),
   updateSettings: (settings: Settings) => invoke<Settings>("update_settings", { settings }),
-  sendLan: (peer: Peer, paths: string[]) =>
-    invoke<string>("send_lan", { ip: peer.ip, port: peer.port, paths }),
+  /** `peer` is the instance id of a nearby device. */
+  sendLan: (peer: string, paths: string[]) => invoke<string>("send_lan", { peer, paths }),
   sendOnline: (friendId: string, paths: string[]) => invoke<string>("send_online", { friendId, paths }),
+  scanNow: () => invoke("scan_now"),
   respond: (id: string, accept: boolean) => invoke("respond_transfer", { id, accept }),
   cancel: (id: string) => invoke("cancel_transfer", { id }),
   addFriend: (code: string, name: string) => invoke<Friend>("add_friend", { code, name }),
   removeFriend: (id: string) => invoke("remove_friend", { id }),
   renameFriend: (id: string, name: string) => invoke("rename_friend", { id, name }),
+  sendMessage: (peer: string, text: string) => invoke<Message>("send_message", { peer, text }),
+  markRead: (peer: string) => invoke("mark_read", { peer }),
+  deleteChat: (peer: string) => invoke("delete_chat", { peer }),
+  openLink: (url: string) => invoke("open_link", { url }),
   createTextFile: (text: string) => invoke<string>("create_text_file", { text }),
   reveal: (path: string) => invoke("reveal_file", { path }),
+  openReleases: () => invoke("open_releases"),
   openDownloads: () => invoke("open_download_folder"),
   checkPresence: () => invoke("check_presence"),
   setLanguage: (lang: string) => invoke("set_language", { lang }),
@@ -107,43 +169,50 @@ export const api = {
   hotspotStop: () => invoke("hotspot_stop"),
 };
 
+let locale = "en";
+export const setLocale = (l: string) => { locale = l; };
+
 export function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  const u = ["KB", "MB", "GB", "TB"];
-  let i = -1;
-  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
-  return `${n.toFixed(n >= 100 ? 0 : 1)} ${u[i]}`;
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  const digits = i === 0 || n >= 100 ? 0 : 1;
+  return `${n.toLocaleString(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${u[i]}`;
 }
 
 export const formatSpeed = (bps: number) => `${formatBytes(bps)}/s`;
 
 export function formatEta(t: Transfer): string {
-  if (t.status === "waiting") return "—";
-  if (t.speed <= 0) return "…";
+  if (t.speed <= 0) return "–";
   const s = Math.round((t.total - t.bytes) / t.speed);
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 }
 
-export const baseName = (p: string) => p.split(/[/\\]/).filter(Boolean).pop() ?? p;
+export const formatTime = (at: number) => new Date(at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+export const dayKey = (at: number) => new Date(at).toDateString();
+export const isToday = (at: number) => dayKey(at) === dayKey(Date.now());
+export const isYesterday = (at: number) => dayKey(at) === dayKey(Date.now() - 86_400_000);
+export const formatDay = (at: number) => new Date(at).toLocaleDateString(locale, { weekday: "short", day: "numeric", month: "short" });
 
-/** Shared motion presets. */
-export const ease = [0.2, 0.7, 0.1, 1] as const;
-export const rise = {
-  initial: { opacity: 0, y: 14, filter: "blur(4px)" },
-  animate: { opacity: 1, y: 0, filter: "blur(0px)" },
-  exit: { opacity: 0, y: -8, filter: "blur(4px)" },
-  transition: { duration: 0.45, ease },
-};
-export const stagger = (i: number) => ({ ...rise, transition: { ...rise.transition, delay: 0.04 * i } });
+/** File name of a path or an Android `content://` address ("" when that only carries a number). */
+export function baseName(p: string): string {
+  if (p.startsWith("content://")) {
+    let d = p;
+    try { d = decodeURIComponent(p); } catch { /* keep the raw address */ }
+    const last = d.split(/[/:]/).pop() ?? "";
+    return /\.\w{1,8}$/.test(last) ? last : "";
+  }
+  return p.split(/[/\\]/).filter(Boolean).pop() ?? p;
+}
 
 const HUES = [218, 262, 330, 12, 38, 152, 190];
-export function avatarStyle(id: string) {
+/** Stable tint per person; the lightness comes from the theme (see `.avatar`). */
+export function hueOf(id: string) {
   let h = 0;
   for (const c of id) h = (h * 33 + c.charCodeAt(0)) >>> 0;
-  const hue = HUES[h % HUES.length];
-  return { background: `linear-gradient(135deg, hsl(${hue} 85% 60%), hsl(${(hue + 40) % 360} 80% 48%))` };
+  return HUES[h % HUES.length];
 }
 export const initials = (name: string) =>
-  name.split(/[\s_-]+/).filter(Boolean).slice(0, 2).map(w => w[0]!.toUpperCase()).join("") || "?";
+  name.split(/[\s_-]+/).filter(Boolean).slice(0, 2).map(w => [...w][0]!.toUpperCase()).join("") || "?";

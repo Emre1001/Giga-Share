@@ -24,13 +24,32 @@ pub fn parse_cli(args: &[String], cwd: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Shows the window, recreating it if it was closed to the tray.
 pub fn show_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+    let w = match app.get_webview_window("main") {
+        Some(w) => w,
         #[cfg(desktop)]
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
+        None => match app.config().app.windows.first().map(|c| tauri::WebviewWindowBuilder::from_config(app, c).and_then(|b| b.build())) {
+            Some(Ok(w)) => w,
+            Some(Err(e)) => return log::error!("Cannot open window: {e}"),
+            None => return,
+        },
+        #[cfg(not(desktop))]
+        None => return,
+    };
+    #[cfg(desktop)]
+    let _ = w.unminimize();
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
+/// Whether closing the last window keeps the app running (tray on desktop, background service on Android).
+pub fn keep_running(app: &AppHandle) -> bool {
+    let wanted = app.state::<AppState>().settings().minimize_to_tray;
+    #[cfg(desktop)]
+    return wanted && TRAY_OK.load(Ordering::SeqCst);
+    #[cfg(not(desktop))]
+    wanted
 }
 
 pub fn handle_files(app: &AppHandle, files: Vec<String>) {
@@ -70,6 +89,51 @@ pub fn text(app: &AppHandle, key: &str, arg: &str) -> String {
         ("de", "wantsAdd") => "{} möchte dich hinzufügen",
         ("tr", "wantsAdd") => "{} seni eklemek istiyor",
         (_, "wantsAdd") => "{} wants to add you",
+        ("de", "failed") => "Übertragung fehlgeschlagen",
+        ("tr", "failed") => "Aktarım başarısız",
+        (_, "failed") => "Transfer failed",
+        ("de", "receivingFrom") => "Empfange von {}",
+        ("tr", "receivingFrom") => "{} cihazından alınıyor",
+        (_, "receivingFrom") => "Receiving from {}",
+        ("de", "sendingTo") => "Sende an {}",
+        ("tr", "sendingTo") => "{} cihazına gönderiliyor",
+        (_, "sendingTo") => "Sending to {}",
+        ("de", "accept") => "Annehmen",
+        ("tr", "accept") => "Kabul et",
+        (_, "accept") => "Accept",
+        ("de", "decline") => "Ablehnen",
+        ("tr", "decline") => "Reddet",
+        (_, "decline") => "Decline",
+        ("de", "cancel") => "Abbrechen",
+        ("tr", "cancel") => "İptal",
+        (_, "cancel") => "Cancel",
+        ("de", "bgTitle") => "Bereit zum Empfangen",
+        ("tr", "bgTitle") => "Almaya hazır",
+        (_, "bgTitle") => "Ready to receive",
+        ("de", "bgText") => "Geräte im WLAN und Freunde können dir Dateien senden",
+        ("tr", "bgText") => "Wi-Fi'daki cihazlar ve arkadaşlar sana dosya gönderebilir",
+        (_, "bgText") => "Devices on your Wi-Fi and friends can send you files",
+        ("de", "open") => "Öffnen",
+        ("tr", "open") => "Aç",
+        (_, "open") => "Open",
+        ("de", "reply") => "Antworten",
+        ("tr", "reply") => "Yanıtla",
+        (_, "reply") => "Reply",
+        ("de", "markRead") => "Gelesen",
+        ("tr", "markRead") => "Okundu",
+        (_, "markRead") => "Mark as read",
+        ("de", "you") => "Du",
+        ("tr", "you") => "Sen",
+        (_, "you") => "You",
+        ("de", "stop") => "Beenden",
+        ("tr", "stop") => "Durdur",
+        (_, "stop") => "Stop",
+        ("de", "pausedTitle") => "Empfang pausiert",
+        ("tr", "pausedTitle") => "Alım duraklatıldı",
+        (_, "pausedTitle") => "Receiving is paused",
+        ("de", "pausedText") => "Giga-Share läuft gerade nicht. Tippe, um wieder empfangsbereit zu sein.",
+        ("tr", "pausedText") => "Giga-Share şu anda çalışmıyor. Yeniden almaya hazır olmak için dokun.",
+        (_, "pausedText") => "Giga-Share is not running. Tap to be ready to receive again.",
         _ => key,
     };
     s.replace("{}", arg)
@@ -83,6 +147,131 @@ pub fn notify_if_hidden(app: &AppHandle, title: &str, body: &str) {
     if !visible {
         use tauri_plugin_notification::NotificationExt;
         let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+// ── Transfer lifecycle: kept in AppState for late UIs, mirrored to OS notifications ──
+
+/// A transfer waits for a decision. Desktop brings the window up; Android posts a notification
+/// with Accept / Decline that works without opening the app.
+pub fn on_request(app: &AppHandle, id: &str, ev: serde_json::Value, peer: &str, what: &str, size: u64) {
+    app.state::<AppState>().requests.lock().unwrap().push(ev);
+    let title = text(app, "wantsSend", peer);
+    let body = format!("{what} · {}", human_size(size));
+    #[cfg(target_os = "android")]
+    crate::android::request(app, id, &title, &body);
+    #[cfg(desktop)]
+    {
+        let _ = id;
+        notify_if_hidden(app, &title, &body);
+        show_main(app);
+    }
+}
+
+pub fn request_closed(app: &AppHandle, id: &str) {
+    app.state::<AppState>().requests.lock().unwrap().retain(|r| r["id"] != id);
+    #[cfg(target_os = "android")]
+    crate::android::clear(id);
+}
+
+/// Like `on_request`: kept for a UI that starts later, answerable from the notification.
+pub fn on_friend_request(app: &AppHandle, id: &str, ev: serde_json::Value, name: &str) {
+    app.state::<AppState>().friend_requests.lock().unwrap().push(ev);
+    let (title, body) = (text(app, "friendReq", ""), text(app, "wantsAdd", name));
+    #[cfg(target_os = "android")]
+    crate::android::request(app, id, &title, &body);
+    #[cfg(desktop)]
+    {
+        let _ = id;
+        notify_if_hidden(app, &title, &body);
+        show_main(app);
+    }
+}
+
+pub fn friend_request_closed(app: &AppHandle, id: &str) {
+    app.state::<AppState>().friend_requests.lock().unwrap().retain(|r| r["id"] != id);
+    #[cfg(target_os = "android")]
+    crate::android::clear(id);
+}
+
+pub fn on_message(app: &AppHandle, peer: &str, name: &str, body: &str) {
+    #[cfg(target_os = "android")]
+    crate::android::message(app, peer, name, body);
+    #[cfg(desktop)]
+    {
+        let _ = peer;
+        let short: String = body.chars().take(180).collect();
+        notify_if_hidden(app, name, &short);
+    }
+}
+
+pub fn human_size(n: u64) -> String {
+    let mut v = n as f64;
+    for u in ["B", "KB", "MB", "GB"] {
+        if v < 1024.0 {
+            return if u == "B" { format!("{n} B") } else { format!("{v:.1} {u}") };
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.1} TB")
+}
+
+pub fn on_started(app: &AppHandle, id: &str, ev: serde_json::Value) {
+    app.state::<AppState>().active.lock().unwrap().insert(id.to_string(), ev);
+    on_progress(app, id, 0, 0, 0.0);
+}
+
+/// Called about once a second while bytes flow.
+#[allow(unused_variables)]
+pub fn on_progress(app: &AppHandle, id: &str, done: u64, total: u64, speed: f64) {
+    #[cfg(target_os = "android")]
+    {
+        // Copy out first: posting takes a moment and must not hold the lock.
+        let ev = app.state::<AppState>().active.lock().unwrap().get(id).cloned();
+        if let Some(ev) = ev {
+            let peer = ev["peer"].as_str().unwrap_or_default();
+            let key = if ev["direction"] == "send" { "sendingTo" } else { "receivingFrom" };
+            let percent = if total > 0 { (done as u128 * 100 / total as u128) as i32 } else { -1 };
+            let mut body = ev["file_name"].as_str().unwrap_or_default().to_string();
+            if speed > 0.0 {
+                let left = (total.saturating_sub(done) as f64 / speed) as u64;
+                body = format!("{body} · {}/s · {}:{:02}", human_size(speed as u64), left / 60, left % 60);
+            }
+            crate::android::progress(app, id, &text(app, key, peer), &body, percent);
+        }
+    }
+}
+
+pub fn on_finished(app: &AppHandle, id: &str, status: &str, path: Option<&str>) {
+    let state = app.state::<AppState>();
+    let ev = state.active.lock().unwrap().remove(id);
+    state.requests.lock().unwrap().retain(|r| r["id"] != id);
+    let name = ev.as_ref().and_then(|e| e["file_name"].as_str()).unwrap_or_default().to_string();
+    let title = match status {
+        "done" => text(app, "complete", ""),
+        "failed" => text(app, "failed", ""),
+        _ => {
+            #[cfg(target_os = "android")]
+            crate::android::clear(id);
+            return;
+        }
+    };
+    #[cfg(target_os = "android")]
+    crate::android::finished(app, id, &title, &name, path);
+    #[cfg(desktop)]
+    notify_if_hidden(app, &title, path.unwrap_or(&name));
+}
+
+/// Decision from the UI or an Android notification action.
+pub fn respond(app: &AppHandle, id: &str, accept: bool) {
+    if let Some(tx) = app.state::<AppState>().pending.lock().unwrap().remove(id) {
+        let _ = tx.send(accept);
+    }
+}
+
+pub fn cancel(app: &AppHandle, id: &str) {
+    if let Some(t) = app.state::<AppState>().cancels.lock().unwrap().get(id) {
+        t.cancel();
     }
 }
 
@@ -117,21 +306,11 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         Err(e) => log::warn!("Tray unavailable: {e}"),
     }
 
-    if let Some(w) = app.get_webview_window("main") {
-        let handle = app.handle().clone();
-        w.on_window_event(move |e| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                let to_tray = handle.state::<AppState>().settings().minimize_to_tray;
-                if to_tray && TRAY_OK.load(Ordering::SeqCst) {
-                    api.prevent_close();
-                    if let Some(w) = handle.get_webview_window("main") {
-                        let _ = w.hide();
-                    }
-                }
-            }
-        });
-        if std::env::args().any(|a| a == "--minimized") && TRAY_OK.load(Ordering::SeqCst) {
-            let _ = w.hide();
+    // Closing the window destroys it (see `keep_running`) and the tray recreates it, so a tray-only
+    // app runs without a webview. Autostart (`--minimized`) drops it right away.
+    if std::env::args().any(|a| a == "--minimized") && TRAY_OK.load(Ordering::SeqCst) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.destroy();
         }
     }
 
@@ -155,6 +334,10 @@ fn launcher_path() -> Result<PathBuf, String> {
 #[cfg(target_os = "linux")]
 pub fn set_context_menu(enabled: bool) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
+    // A test instance must not take over the entry of the installed app.
+    if crate::state::dev_var("GIGASHARE_CONFIG_DIR").is_some() {
+        return Ok(());
+    }
 
     let data = dirs::data_dir().ok_or("No data dir")?;
     let exe = launcher_path()?.to_string_lossy().replace('"', "\\\"");
@@ -206,6 +389,10 @@ pub fn set_context_menu(enabled: bool) -> Result<(), String> {
 pub fn set_context_menu(enabled: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // A test instance must not take over the entry of the installed app.
+    if crate::state::dev_var("GIGASHARE_CONFIG_DIR").is_some() {
+        return Ok(());
+    }
 
     let appdata = std::env::var("APPDATA").map_err(|e| e.to_string())?;
     let lnk = PathBuf::from(appdata).join("Microsoft\\Windows\\SendTo\\Giga-Share.lnk");
@@ -236,6 +423,13 @@ pub fn set_context_menu(_enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(human_size(999), "999 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(3 << 30), "3.0 GB");
+    }
 
     #[test]
     fn cli() {
