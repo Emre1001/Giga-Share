@@ -13,15 +13,20 @@ on:
       tag:
         description: "Release tag to upload to (e.g. v1.1.0)"
         required: true
+      reuse_run:
+        description: "Build only Android and take the desktop and macOS files from this run id"
+        required: false
 
 permissions:
   contents: write
+  actions: read
 
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   desktop:
+    if: ${{ !github.event.inputs.reuse_run }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +83,7 @@ jobs:
           path: out/*
 
   macos:
+    if: ${{ !github.event.inputs.reuse_run }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -164,6 +170,8 @@ jobs:
 
   release:
     needs: [desktop, macos, android]
+    # Skipped jobs are fine (reused run), failed ones are not.
+    if: ${{ !cancelled() && needs.android.result == 'success' && !contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -171,6 +179,26 @@ jobs:
         with:
           path: dl
           merge-multiple: true
+      - name: Wait for the desktop and macOS builds of the reused run
+        if: ${{ github.event.inputs.reuse_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.inputs.reuse_run }}
+        run: |
+          while true; do
+            jobs=$(gh run view "$RUN" --json jobs --jq '.jobs[] | select((.name | startswith("desktop")) or .name == "macos") | "\(.status):\(.conclusion)"')
+            echo $jobs
+            if echo "$jobs" | grep -qE '^completed:(failure|cancelled|timed_out|skipped)'; then echo "A build of run $RUN did not succeed"; exit 1; fi
+            [[ $(echo "$jobs" | grep -c '^completed:success') == 3 ]] && break
+            sleep 60
+          done
+      - uses: actions/download-artifact@v4
+        if: ${{ github.event.inputs.reuse_run }}
+        with:
+          path: dl
+          merge-multiple: true
+          run-id: ${{ github.event.inputs.reuse_run }}
+          github-token: ${{ github.token }}
       - name: Updater manifest
         run: |
           V=$(node -p "require('./src-tauri/tauri.conf.json').version")
