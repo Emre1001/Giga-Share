@@ -29,16 +29,16 @@ export const transfers = {
     if (history.some(h => h.id === p.id)) saveHistory(history.filter(h => h.id !== p.id));
     map.set(p.id, {
       id: p.id, direction: p.direction, peer: p.peer, via: p.via, secure: p.secure, name: p.file_name, count: p.file_count, folder: p.folder,
-      total: p.total, bytes: old?.bytes ?? 0, speed: 0,
+      total: p.total, bytes: old?.bytes ?? 0, speed: 0, group: p.group,
       status: p.direction === "send" ? "waiting" : "active", at: old?.at ?? Date.now(),
     });
     changed();
   },
-  progress(p: { id: string; bytes: number; total: number; speed: number; route: Route; index: number; file: string }) {
+  progress(p: { id: string; bytes: number; total: number; speed: number; route: Route; index: number; file: string; sources?: number }) {
     const t = map.get(p.id);
     if (!t) return;
     map.set(p.id, {
-      ...t, status: "active", bytes: p.bytes, total: p.total, speed: p.speed, route: p.route ?? t.route, index: p.index, file: p.file,
+      ...t, status: "active", bytes: p.bytes, total: p.total, speed: p.speed, route: p.route ?? t.route, index: p.index, file: p.file, sources: p.sources,
     });
     changed();
   },
@@ -55,12 +55,15 @@ export const transfers = {
     map.set(p.id, done);
     saveHistory([done, ...history.filter(h => h.id !== p.id)]);
     changed();
-    setTimeout(() => {
+    const drop = () => {
       if (map.get(p.id) !== done) return;
+      // Cards of a send to several stay until the last of them is through.
+      if (done.group && [...map.values()].some(x => x.group === done.group && isRunning(x))) return void setTimeout(drop, 2000);
       map.delete(p.id);
       targets.delete(p.id);
       changed();
-    }, p.status === "done" ? 6000 : 10000);
+    };
+    setTimeout(drop, p.status === "done" ? 6000 : 10000);
     return done;
   },
   has: (id: string) => map.has(id),

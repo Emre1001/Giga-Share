@@ -22,7 +22,9 @@ pub const PORT: u16 = 52525;
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 52, 52);
 const INTERVAL: Duration = Duration::from_secs(2);
 /// Without a window nobody watches the list: save battery.
-const INTERVAL_BACKGROUND: Duration = Duration::from_secs(5);
+const INTERVAL_BACKGROUND: Duration = Duration::from_secs(6);
+/// Screen off: just often enough that others do not drop us (they wait `PEER_TIMEOUT`).
+const INTERVAL_SCREEN_OFF: Duration = Duration::from_secs(11);
 const PEER_TIMEOUT: Duration = Duration::from_secs(14);
 const REPLY_EVERY: Duration = Duration::from_secs(3);
 const SWEEP_EVERY: Duration = Duration::from_secs(25);
@@ -132,7 +134,7 @@ fn hellos(app: &AppHandle) -> [String; 2] {
             "GIGASHARE_V3:{}|{}|{}|{}|{}|{}",
             state.instance_id,
             s.device_name.replace('|', " "),
-            device_type(),
+            device_type(state.tv.load(Ordering::SeqCst)),
             s.port,
             os_type(),
             p2p_id
@@ -245,7 +247,12 @@ fn announce(app: AppHandle, sock: UdpSocket, rx: Receiver<()>) {
         if removed {
             emit_peers(&app);
         }
-        forced = match rx.recv_timeout(if ui { INTERVAL } else { INTERVAL_BACKGROUND }) {
+        let pause = match (state.screen_on.load(Ordering::SeqCst), ui) {
+            (false, _) => INTERVAL_SCREEN_OFF,
+            (true, true) => INTERVAL,
+            (true, false) => INTERVAL_BACKGROUND,
+        };
+        forced = match rx.recv_timeout(pause) {
             Ok(()) => {
                 while rx.try_recv().is_ok() {}
                 true
@@ -343,6 +350,8 @@ fn listen(app: AppHandle, sock: UdpSocket) {
         }
         if let (true, Some(id)) = (new, p2p) {
             crate::messages::flush(&app, &id);
+            crate::mesh::sync_soon(&app, &id);
+            crate::profile::sync_soon(&app, &id);
         }
         // Answer directly: the other side may never see our broadcasts.
         if replied.get(&from.ip()).is_none_or(|t| t.elapsed() >= REPLY_EVERY) {

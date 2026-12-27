@@ -21,13 +21,17 @@ pub struct Settings {
     /// Accept without asking: LAN devices / online friends, set separately.
     pub auto_accept_lan: bool,
     pub auto_accept_online: bool,
+    /// Own profile picture, shown to friends (hash in `media/`).
+    pub avatar: Option<String>,
+    /// Close friends may send without being asked.
+    pub auto_accept_close: bool,
     /// Pre-2.1 single switch; migrated into both fields on load.
     #[serde(skip_serializing)]
     pub auto_accept: Option<bool>,
     /// Over the internet only friends can reach this device; strangers are refused before anyone is asked.
     pub friends_only: bool,
-    /// Do not talk to versions before 1.2, whose LAN transfers are not encrypted.
-    pub lan_encrypted_only: bool,
+    /// Also talk to versions before 1.2, whose LAN transfers are not encrypted. Off by default.
+    pub lan_allow_old: bool,
     /// Devices added by address, for networks that keep devices from finding each other.
     pub lan_hosts: Vec<String>,
     pub speed_limit_lan_mbps: f64,
@@ -35,6 +39,20 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// "Send with Giga-Share" entry in the file manager / Explorer context menu.
     pub context_menu: bool,
+    /// Desktop: bring the window up for requests and calls, and also for messages.
+    pub open_on_request: bool,
+    pub open_on_message: bool,
+    /// Tell the others that their messages have been read.
+    pub read_receipts: bool,
+    /// Sending to several devices at once: they pass parts on to each other.
+    pub swarm_help: bool,
+    /// The first-start setup is done. Settings saved by earlier versions count as done.
+    #[serde(default = "yes")]
+    pub setup_done: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -45,14 +63,21 @@ impl Default for Settings {
             port: 52526,
             auto_accept_lan: false,
             auto_accept_online: false,
+            auto_accept_close: true,
+            avatar: None,
             auto_accept: None,
             friends_only: true,
-            lan_encrypted_only: false,
+            lan_allow_old: false,
             lan_hosts: Vec::new(),
             speed_limit_lan_mbps: 0.0,
             speed_limit_online_mbps: 0.0,
             minimize_to_tray: true,
             context_menu: true,
+            open_on_request: true,
+            open_on_message: false,
+            read_receipts: true,
+            swarm_help: true,
+            setup_done: false,
         }
     }
 }
@@ -80,6 +105,8 @@ pub struct PeerEntry {
 
 pub struct AppState {
     pub config_dir: PathBuf,
+    /// Seals what is kept on disk.
+    pub vault: crate::secure::Vault,
     /// Random per-process id, used by discovery to ignore our own broadcasts.
     pub instance_id: String,
     pub settings: RwLock<Settings>,
@@ -113,20 +140,42 @@ pub struct AppState {
     pub frontend_ready: AtomicBool,
     /// UI language (en/de/tr) for notifications.
     pub lang: Mutex<String>,
+    /// Android: false while the screen is off; the search slows down then.
+    pub screen_on: AtomicBool,
+    /// This is a television (Android TV).
+    pub tv: AtomicBool,
+    pub swarms: Mutex<HashMap<String, std::sync::Arc<crate::swarm::Swarm>>>,
+    pub mesh: crate::mesh::Mesh,
+    pub calls: crate::call::Calls,
 }
 
 impl AppState {
     pub fn new(config_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&config_dir);
-        let mut settings: Settings = read_json(&config_dir.join("settings.json")).unwrap_or_default();
+        let file = config_dir.join("settings.json");
+        let mut settings: Settings = read_json(&file).unwrap_or_else(|| {
+            // An identity without saved settings is an older installation, not a new one.
+            let new = Settings { setup_done: config_dir.join("p2p.key").exists(), ..Settings::default() };
+            // Written at once, so that a setup left halfway comes back next time.
+            if !new.setup_done && !file.exists() {
+                let _ = write_json(&file, &new);
+            }
+            new
+        });
         if let Some(v) = settings.auto_accept.take() {
             settings.auto_accept_lan = v;
             settings.auto_accept_online = v;
         }
-        let friends: Vec<Friend> = read_json(&config_dir.join("friends.json")).unwrap_or_default();
-        let messages: Vec<Message> = read_json(&config_dir.join("messages.json")).unwrap_or_default();
+        let vault = crate::secure::Vault::load(&config_dir, portable_config_dir().is_none());
+        for name in ["friends.json", "messages.json"] {
+            vault.seal_existing(&config_dir.join(name));
+        }
+        let friends: Vec<Friend> = vault.read_json(&config_dir.join("friends.json")).unwrap_or_default();
+        let messages: Vec<Message> = vault.read_json(&config_dir.join("messages.json")).unwrap_or_default();
+        let mesh = crate::mesh::Mesh::load(&config_dir, vault.clone());
         Self {
             config_dir,
+            vault,
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             settings: RwLock::new(settings),
             peers: Mutex::new(HashMap::new()),
@@ -151,6 +200,11 @@ impl AppState {
             cli_files: Mutex::new(Vec::new()),
             frontend_ready: AtomicBool::new(false),
             lang: Mutex::new("en".into()),
+            screen_on: AtomicBool::new(true),
+            tv: AtomicBool::new(false),
+            swarms: Mutex::default(),
+            mesh,
+            calls: Default::default(),
         }
     }
 
@@ -179,7 +233,7 @@ impl AppState {
     }
 
     pub fn save_friends(&self, friends: &[Friend]) -> Result<(), String> {
-        write_json(&self.config_dir.join("friends.json"), &friends)
+        self.vault.write_json(&self.config_dir.join("friends.json"), &friends)
     }
 }
 
@@ -239,8 +293,9 @@ pub fn os_type() -> &'static str {
     }
 }
 
-pub fn device_type() -> &'static str {
+pub fn device_type(tv: bool) -> &'static str {
     match os_type() {
+        "android" if tv => "tv",
         "android" | "ios" => "mobile",
         _ => "desktop",
     }
@@ -273,6 +328,21 @@ fn default_download_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_is_only_for_new_installations() {
+        let dir = std::env::temp_dir().join(format!("gs-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!AppState::new(dir.clone()).settings().setup_done);
+        // Left halfway, it is asked again.
+        std::fs::write(dir.join("p2p.key"), b"x").unwrap();
+        assert!(!AppState::new(dir.clone()).settings().setup_done);
+        std::fs::write(dir.join("settings.json"), r#"{"port": 52530}"#).unwrap();
+        assert!(AppState::new(dir.clone()).settings().setup_done);
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        assert!(AppState::new(dir.clone()).settings().setup_done);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn old_auto_accept_migrates_to_both() {

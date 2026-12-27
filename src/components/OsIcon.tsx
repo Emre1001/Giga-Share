@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { Monitor, Smartphone } from 'lucide-react';
 
 interface OsIconProps {
@@ -27,15 +27,38 @@ const LinuxIcon: React.FC<{ size: number; color: string }> = ({ size, color }) =
   </svg>
 );
 
+const ANDROID = "M17.523 15.34a1.003 1.003 0 010-2.007 1.003 1.003 0 010 2.006zm-11.046 0a1.003 1.003 0 010-2.007 1.003 1.003 0 010 2.006zm11.405-6.02l2.023-3.503a.42.42 0 00-.153-.573.42.42 0 00-.573.154l-2.047 3.544C15.53 8.098 13.83 7.588 12 7.588c-1.83 0-3.53.51-5.132 1.354L4.822 5.398a.42.42 0 00-.573-.154.42.42 0 00-.154.573l2.023 3.503C2.835 11.265.548 14.812.548 18.89h22.904c0-4.078-2.287-7.625-5.57-9.57z";
+
 const AndroidIcon: React.FC<{ size: number; color: string }> = ({ size, color }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill={color} className="os-icon">
-    <path d="M17.523 15.34a1.003 1.003 0 010-2.007 1.003 1.003 0 010 2.006zm-11.046 0a1.003 1.003 0 010-2.007 1.003 1.003 0 010 2.006zm11.405-6.02l2.023-3.503a.42.42 0 00-.153-.573.42.42 0 00-.573.154l-2.047 3.544C15.53 8.098 13.83 7.588 12 7.588c-1.83 0-3.53.51-5.132 1.354L4.822 5.398a.42.42 0 00-.573-.154.42.42 0 00-.154.573l2.023 3.503C2.835 11.265.548 14.812.548 18.89h22.904c0-4.078-2.287-7.625-5.57-9.57z" />
+    <path d={ANDROID} />
   </svg>
 );
 
+/** A television; on Android TV the little robot sits cut into its lower right corner. */
+const TvIcon: React.FC<{ size: number; color: string; android: boolean }> = ({ size, color, android }) => {
+  const cut = useId();
+  const at = "translate(8.5 9.6) scale(.66)";
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill={color} className="os-icon">
+      {android && (
+        <mask id={cut}>
+          <rect width="24" height="24" fill="#fff" />
+          <path d={ANDROID} transform={at} fill="#000" stroke="#000" strokeWidth="5.2" strokeLinejoin="round" />
+        </mask>
+      )}
+      <g mask={android ? `url(#${cut})` : undefined}>
+        <path d="M2.6 3h18.8C22.3 3 23 3.7 23 4.6v11.8c0 .9-.7 1.6-1.6 1.6H2.6C1.7 18 1 17.3 1 16.4V4.6C1 3.7 1.7 3 2.6 3z" />
+        <rect x="6.5" y="19.6" width="11" height="1.9" rx=".95" />
+      </g>
+      {android && <path d={ANDROID} transform={at} />}
+    </svg>
+  );
+};
+
 export const OsIcon: React.FC<OsIconProps> = ({ os, type = 'desktop', size = 24, color = 'currentColor' }) => {
-  switch (os) {
-    case 'windows':
+  if (type === 'tv') return <TvIcon size={size} color={color} android={os === 'android'} />;
+  switch (os) {    case 'windows':
       return <WindowsIcon size={size} color={color} />;
     case 'macos':
       return <AppleIcon size={size} color={color} />;

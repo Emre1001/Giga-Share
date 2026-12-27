@@ -1,15 +1,19 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, State};
 
 use crate::friends::{self, Friend, Link};
-use crate::messages::{self, Message};
+use crate::mesh::{self, Group, Member};
+use crate::messages::{self, Kind, Message};
 use crate::p2p::{self, P2pStatus};
 use crate::protocol::{collect_files, Bundle};
 #[cfg(target_os = "android")]
 use crate::protocol::{FileEntry, LocalFile};
 use crate::state::{AppState, Peer, Settings};
+use crate::swarm;
 use crate::{desktop, discovery, transfer};
+use base64::Engine;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 pub struct Bootstrap {
@@ -30,6 +34,14 @@ pub struct Bootstrap {
     /// Open requests and running transfers, for a UI that starts after they began.
     requests: Vec<serde_json::Value>,
     active: Vec<serde_json::Value>,
+    groups: Vec<Group>,
+    stickers: Vec<Sticker>,
+    /// A call that is ringing or running.
+    call: Option<serde_json::Value>,
+    /// Our own P2P id, once the node is up.
+    my_id: Option<String>,
+    /// Running on a television.
+    tv: bool,
 }
 
 fn update_kind() -> &'static str {
@@ -66,6 +78,11 @@ pub fn frontend_ready(app: AppHandle, state: State<AppState>) -> Bootstrap {
         update_kind: update_kind(),
         requests: state.requests.lock().unwrap().clone(),
         active: state.active.lock().unwrap().values().cloned().collect(),
+        groups: state.mesh.groups(),
+        stickers: stickers(&state),
+        call: state.calls.info(),
+        my_id: state.router.get().map(|r| hex::encode(r.endpoint().id().as_bytes())),
+        tv: state.tv.load(Ordering::SeqCst),
     }
 }
 
@@ -85,10 +102,16 @@ pub fn update_settings(app: AppHandle, state: State<AppState>, mut settings: Set
     settings.speed_limit_lan_mbps = settings.speed_limit_lan_mbps.max(0.0);
     settings.speed_limit_online_mbps = settings.speed_limit_online_mbps.max(0.0);
     let path = settings.download_path.trim().to_string();
-    std::fs::create_dir_all(&path).map_err(|e| format!("Download folder: {e}"))?;
+    let old = state.settings();
+    if path != old.download_path {
+        // An existing folder passes create_dir_all even when nothing can be written into it (Android).
+        std::fs::create_dir_all(&path).map_err(|e| format!("Download folder: {e}"))?;
+        let probe = std::path::Path::new(&path).join(".gigashare-write-test");
+        std::fs::write(&probe, b"ok").map_err(|e| format!("Download folder: {e}"))?;
+        let _ = std::fs::remove_file(&probe);
+    }
     settings.download_path = path;
 
-    let old = state.settings();
     if old.context_menu != settings.context_menu {
         desktop::set_context_menu(settings.context_menu)?;
     }
@@ -96,7 +119,7 @@ pub fn update_settings(app: AppHandle, state: State<AppState>, mut settings: Set
     if old.lan_hosts != settings.lan_hosts || old.device_name != settings.device_name {
         discovery::scan_now(&app);
     }
-    if old.port != settings.port || old.lan_encrypted_only != settings.lan_encrypted_only {
+    if old.port != settings.port || old.lan_allow_old != settings.lan_allow_old {
         transfer::restart_server(&app);
     }
     #[cfg(target_os = "android")]
@@ -149,13 +172,108 @@ fn describe(p: &str) -> Option<PathInfo> {
 #[tauri::command]
 pub async fn send_lan(app: AppHandle, peer: String, paths: Vec<String>) -> Result<String, String> {
     let files = open_files(&app, paths).await?;
-    transfer::send(app, &peer, files)
+    transfer::send(app, &peer, Arc::new(files), None)
 }
 
 #[tauri::command]
 pub async fn send_online(app: AppHandle, friend_id: String, paths: Vec<String>) -> Result<String, String> {
     let files = open_files(&app, paths).await?;
-    p2p::send_to_friend(app, &friend_id, files)
+    let (id, name, via) = p2p::target_of(&app, &friend_id)?;
+    p2p::send_files(app, id, name, via, Arc::new(files), None)
+}
+
+/// One receiver of `send_many`: `lan:<instance id>` or `friend:<p2p id>`, and what it gets.
+#[derive(Deserialize)]
+pub struct Delivery {
+    target: String,
+    paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct Sent {
+    target: String,
+    id: Option<String>,
+    error: Option<String>,
+}
+
+enum Route {
+    /// Encrypted endpoint: can take part in a group send.
+    P2p(swarm::Target),
+    /// A version before 1.2 on the LAN.
+    Old(String),
+}
+
+fn route(app: &AppHandle, target: &str) -> Result<Route, String> {
+    let (kind, id) = target.split_once(':').ok_or("Unknown friend")?;
+    if kind == "p2p" {
+        // A member of one of our groups, who need not be a friend.
+        let state = app.state::<AppState>();
+        let near = state.nearby(id);
+        let name = state.friend(id).map(|f| f.display_name).or_else(|| near.as_ref().map(|p| p.name.clone())).or_else(|| state.mesh.member_name(id)).ok_or("Unknown friend")?;
+        let via = if near.is_some() { crate::protocol::Via::Lan } else { crate::protocol::Via::Online };
+        return Ok(Route::P2p(swarm::Target { p2p_id: id.to_string(), name, via }));
+    }
+    if kind == "friend" {
+        let (p2p_id, name, via) = p2p::target_of(app, id)?;
+        return Ok(Route::P2p(swarm::Target { p2p_id, name, via }));
+    }
+    let peer = app.state::<AppState>().peers.lock().unwrap().get(id).map(|e| e.peer.clone()).ok_or("Device went offline")?;
+    match (peer.p2p_id, peer.quic_port) {
+        (Some(p2p_id), Some(_)) => Ok(Route::P2p(swarm::Target { p2p_id, name: peer.name, via: crate::protocol::Via::Lan })),
+        _ => Ok(Route::Old(id.to_string())),
+    }
+}
+
+/// Several receivers at once, each with its own selection. Those that get the same selection help each other.
+#[tauri::command]
+pub async fn send_many(app: AppHandle, group: String, deliveries: Vec<Delivery>) -> Result<Vec<Sent>, String> {
+    if deliveries.is_empty() || deliveries.len() > 64 || group.len() > 64 {
+        return Err("Nothing to send".into());
+    }
+    let mut sets: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for d in deliveries {
+        match sets.iter_mut().find(|(paths, _)| *paths == d.paths) {
+            Some((_, targets)) => targets.push(d.target),
+            None => sets.push((d.paths, vec![d.target])),
+        }
+    }
+    let mut out = Vec::new();
+    for (paths, targets) in sets {
+        let what = match open_files(&app, paths).await {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                out.extend(targets.into_iter().map(|target| Sent { target, id: None, error: Some(e.clone()) }));
+                continue;
+            }
+        };
+        let mut together: Vec<(String, swarm::Target)> = Vec::new();
+        for target in targets {
+            let res = match route(&app, &target) {
+                Ok(Route::P2p(t)) => {
+                    together.push((target, t));
+                    continue;
+                }
+                Ok(Route::Old(peer)) => transfer::send(app.clone(), &peer, what.clone(), Some(group.clone())),
+                Err(e) => Err(e),
+            };
+            let (id, error) = res.map_or_else(|e| (None, Some(e)), |id| (Some(id), None));
+            out.push(Sent { target, id, error });
+        }
+        // A group send needs at least two; alone it is an ordinary transfer (which can resume across restarts).
+        if together.len() == 1 {
+            let (target, t) = together.remove(0);
+            let res = p2p::send_files(app.clone(), t.p2p_id, t.name, t.via, what.clone(), Some(group.clone()));
+            let (id, error) = res.map_or_else(|e| (None, Some(e)), |id| (Some(id), None));
+            out.push(Sent { target, id, error });
+        } else if !together.is_empty() {
+            let (names, peers): (Vec<String>, Vec<swarm::Target>) = together.into_iter().unzip();
+            match swarm::send(&app, peers, what.clone(), group.clone()) {
+                Ok(ids) => out.extend(names.into_iter().zip(ids).map(|(target, id)| Sent { target, id: Some(id), error: None })),
+                Err(e) => out.extend(names.into_iter().map(|target| Sent { target, id: None, error: Some(e.clone()) })),
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -163,9 +281,109 @@ pub fn scan_now(app: AppHandle) {
     discovery::scan_now(&app);
 }
 
+/// Sticker or recording, as base64.
+#[derive(Deserialize)]
+pub struct NewMedia {
+    data: String,
+    mime: String,
+    #[serde(default)]
+    ms: u64,
+    #[serde(default)]
+    peaks: Vec<u8>,
+}
+
+fn decode(data: &str) -> Result<Vec<u8>, String> {
+    if data.len() > messages::MAX_VOICE / 3 * 4 + 8 {
+        return Err("This sticker or recording is too large".into());
+    }
+    base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| "Bad data".to_string())
+}
+
 #[tauri::command]
-pub fn send_message(app: AppHandle, peer: String, text: String) -> Result<Message, String> {
-    messages::send(&app, &peer, &text)
+pub async fn send_message(app: AppHandle, peer: String, kind: Kind, text: String, reply: Option<String>, media: Option<NewMedia>) -> Result<Message, String> {
+    let media = match media {
+        Some(m) => Some((decode(&m.data)?, m.mime, m.ms, m.peaks)),
+        None => None,
+    };
+    messages::send(&app, &peer, messages::New { kind, text, reply, media })
+}
+
+/// Sends a sticker we already have.
+#[tauri::command]
+pub async fn send_sticker(app: AppHandle, peer: String, hash: String, reply: Option<String>) -> Result<Message, String> {
+    let state = app.state::<AppState>();
+    let path = messages::media_path(&state, &hash).ok_or("The file is no longer there")?;
+    let bytes = state.vault.read(&path).ok_or("The file is no longer there")?;
+    let mime = image_type(&bytes).ok_or("Bad data")?.to_string();
+    messages::send(&app, &peer, messages::New { kind: Kind::Sticker, text: String::new(), reply, media: Some((bytes, mime, 0, Vec::new())) })
+}
+
+#[tauri::command]
+pub fn react(app: AppHandle, peer: String, target: String, emoji: String) -> Result<(), String> {
+    messages::react(&app, &peer, &target, &emoji)
+}
+
+/// The bytes of a sticker or voice message.
+#[tauri::command]
+pub async fn media(app: AppHandle, hash: String) -> Result<tauri::ipc::Response, String> {
+    let state = app.state::<AppState>();
+    let path = messages::media_path(&state, &hash).ok_or("The file is no longer there")?;
+    let bytes = state.vault.read(&path).ok_or("The file is no longer there")?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Sticker {
+    hash: String,
+    mime: String,
+}
+
+fn stickers(state: &AppState) -> Vec<Sticker> {
+    state.vault.read_json(&state.config_dir.join("stickers.json")).unwrap_or_default()
+}
+
+pub(crate) fn image_type(b: &[u8]) -> Option<&'static str> {
+    match b {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Adds a sticker to the own collection: new bytes, or (`hash`) one that came in a message.
+#[tauri::command]
+pub fn sticker_add(state: State<AppState>, data: Option<String>, hash: Option<String>) -> Result<Vec<Sticker>, String> {
+    let bytes = match (data, &hash) {
+        (Some(d), _) => decode(&d)?,
+        (None, Some(h)) => state.vault.read(&messages::media_path(&state, h).ok_or("Bad data")?).ok_or("The file is no longer there")?,
+        _ => return Err("Bad data".into()),
+    };
+    if bytes.len() > messages::MAX_STICKER {
+        return Err("This sticker or recording is too large".into());
+    }
+    let mime = image_type(&bytes).ok_or("Bad data")?.to_string();
+    let hash = messages::save_media(&state, &bytes)?;
+    let mut list = stickers(&state);
+    list.retain(|s| s.hash != hash);
+    list.insert(0, Sticker { hash, mime });
+    list.truncate(200);
+    state.vault.write_json(&state.config_dir.join("stickers.json"), &list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn sticker_remove(state: State<AppState>, hash: String) -> Result<Vec<Sticker>, String> {
+    let mut list = stickers(&state);
+    list.retain(|s| s.hash != hash);
+    state.vault.write_json(&state.config_dir.join("stickers.json"), &list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn create_group(app: AppHandle, name: String, members: Vec<Member>) -> Result<Group, String> {
+    mesh::create(&app, &name, members)
 }
 
 #[tauri::command]
@@ -260,13 +478,44 @@ pub fn remove_friend(state: State<AppState>, id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn rename_friend(state: State<AppState>, id: String, name: String) -> Result<(), String> {
     let name = crate::protocol::clean_text(&name, 40);
-    if name.is_empty() {
-        return Err("Name cannot be empty".into());
-    }
     let mut list = state.friends.lock().unwrap();
     let f = list.iter_mut().find(|f| f.id == id).ok_or("Unknown friend")?;
-    f.display_name = name;
+    // No nickname: back to what they call themselves.
+    f.display_name = Some(name).filter(|n| !n.is_empty()).or_else(|| f.real_name.clone()).ok_or("Name cannot be empty")?;
     state.save_friends(&list)
+}
+
+#[tauri::command]
+pub fn set_close_friend(state: State<AppState>, id: String, close: bool) -> Result<(), String> {
+    let mut list = state.friends.lock().unwrap();
+    list.iter_mut().find(|f| f.id == id).ok_or("Unknown friend")?.close = close;
+    state.save_friends(&list)
+}
+
+/// Stores a profile picture sent by the UI; `None` removes it.
+fn picture(state: &AppState, data: Option<String>) -> Result<Option<String>, String> {
+    let Some(data) = data else { return Ok(None) };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok().filter(|b| b.len() <= crate::profile::MAX_PICTURE && image_type(b).is_some()).ok_or("Bad data")?;
+    messages::save_media(state, &bytes).map(Some)
+}
+
+#[tauri::command]
+pub fn set_avatar(app: AppHandle, data: Option<String>) -> Result<Settings, String> {
+    let state = app.state::<AppState>();
+    let mut s = state.settings();
+    s.avatar = picture(&state, data)?;
+    state.save_settings(s.clone())?;
+    crate::profile::sync_all(&app);
+    Ok(s)
+}
+
+#[tauri::command]
+pub fn set_friend_photo(state: State<AppState>, id: String, data: Option<String>) -> Result<Vec<Friend>, String> {
+    let photo = picture(&state, data)?;
+    let mut list = state.friends.lock().unwrap();
+    list.iter_mut().find(|f| f.id == id).ok_or("Unknown friend")?.photo = photo;
+    state.save_friends(&list)?;
+    Ok(list.clone())
 }
 
 /// Desktop: shows the file in its folder. Android: opens it.

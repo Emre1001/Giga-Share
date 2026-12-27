@@ -8,6 +8,22 @@ pub struct Friend {
     pub added_at: u64,
     #[serde(default)]
     pub link: Link,
+    /// A close friend: may send without being asked (`Settings::auto_accept_close`).
+    #[serde(default)]
+    pub close: bool,
+    /// What they call themselves; `display_name` is what we call them.
+    #[serde(default)]
+    pub real_name: Option<String>,
+    /// Their profile picture, and one we chose for them instead (hashes in `media/`).
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub photo: Option<String>,
+    /// What their device runs and what it is (`mobile`, `desktop`, `tv`), for the small symbol on their picture.
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 /// Whether the friendship is mutual yet.

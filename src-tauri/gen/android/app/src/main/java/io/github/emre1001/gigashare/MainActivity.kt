@@ -1,6 +1,8 @@
 package io.github.emre1001.gigashare
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +14,7 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.ViewGroup
+import android.webkit.MimeTypeMap
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -39,6 +42,8 @@ class MainActivity : TauriActivity() {
   private var updateHandedOff = false
   /** Conversation to open, from a tapped message notification. */
   private var openChat: String? = null
+  /** Call answered from its notification. */
+  private var answer: String? = null
   private val updateDir get() = File(cacheDir, "updates")
 
   private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
@@ -102,7 +107,29 @@ class MainActivity : TauriActivity() {
       requestPermissions(missing.toTypedArray(), 1)
     }
     handleShare(intent)
-    if (savedInstanceState == null) handleChat(intent)
+    if (savedInstanceState == null) { handleChat(intent); handleCall(intent) }
+  }
+
+  private fun open(f: File): String {
+    if (!f.exists()) return "gone"
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
+    val uri = try { FileProvider.getUriForFile(this, "$packageName.fileprovider", f) }
+      catch (e: IllegalArgumentException) { return e.message ?: "noapp" }
+    // The exact type first; "anything" lets the person pick an app for unknown files.
+    for (type in listOfNotNull(mime, "*/*")) {
+      val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      view.clipData = ClipData.newRawUri(f.name, uri)
+      try {
+        startActivity(view)
+        return ""
+      } catch (e: ActivityNotFoundException) {
+        // Try the next, wider type.
+      } catch (e: Exception) {
+        return e.message ?: e.toString()
+      }
+    }
+    return "noapp"
   }
 
   private fun handleChat(intent: Intent?) {
@@ -140,11 +167,35 @@ class MainActivity : TauriActivity() {
     super.onNewIntent(intent)
     handleShare(intent)
     handleChat(intent)
+    handleCall(intent)
+  }
+
+  private fun handleCall(intent: Intent?) {
+    answer = intent?.getStringExtra("answer") ?: return
+    intent.removeExtra("answer")
+    webView?.evaluateJavascript("window.dispatchEvent(new Event('gs-answer-call'))", null)
+  }
+
+  override fun onStart() {
+    super.onStart()
+    multicastLock?.let { if (!it.isHeld) it.acquire() }
+  }
+
+  /** Off screen the background service holds its own lock; the activity must not keep the radio busy. */
+  override fun onStop() {
+    multicastLock?.let { if (it.isHeld) it.release() }
+    super.onStop()
   }
 
   override fun onWebViewCreate(webView: WebView) {
     this.webView = webView
     webView.addJavascriptInterface(Bridge(), "GigaNative")
+    // The remote's arrows and OK reach the page only while the WebView holds the focus.
+    if (GigaNotify.isTv(this)) {
+      webView.isFocusable = true
+      webView.isFocusableInTouchMode = true
+      webView.requestFocus()
+    }
     onBackPressedDispatcher.addCallback(this, backCallback)
     // Edge-to-edge: forward bar/cut-out insets to CSS (--native-inset-*), shrink the WebView above the keyboard.
     ViewCompat.setOnApplyWindowInsetsListener(webView) { v, all ->
@@ -186,6 +237,29 @@ class MainActivity : TauriActivity() {
   inner class Bridge {
     @JavascriptInterface fun insets(): String = insetsJson()
 
+    /** Opens a received file in another app. "" when it worked, "noapp" or the error otherwise. */
+    @JavascriptInterface fun openFile(path: String): String = open(File(path))
+
+    @JavascriptInterface fun isTv(): Boolean = GigaNotify.isTv(this@MainActivity)
+
+    /** Choosing files on a TV needs access to the storage: there is no system file dialog there. */
+    @JavascriptInterface fun requestStorage() = runOnUiThread {
+      if (Build.VERSION.SDK_INT >= 30) {
+        openFirst(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")),
+          Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+          Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+      } else requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 3)
+    }
+
+    /** A call keeps microphone (and camera) while the app is in the background. */
+    @JavascriptInterface fun callActive(on: Boolean, video: Boolean) = runOnUiThread { GigaNotify.call(this@MainActivity, on, video) }
+
+    @JavascriptInterface fun takeAnswer(): String {
+      val id = answer ?: ""
+      answer = null
+      return id
+    }
+
     @JavascriptInterface fun takeChat(): String {
       val chat = openChat ?: ""
       openChat = null
@@ -194,7 +268,7 @@ class MainActivity : TauriActivity() {
 
     /** The answer arrives in `window.__gsFolder`. */
     @JavascriptInterface fun pickFolder() = runOnUiThread {
-      try { folderPicker.launch(null) } catch (e: android.content.ActivityNotFoundException) { folderPicked("") }
+      try { folderPicker.launch(null) } catch (e: ActivityNotFoundException) { folderPicked("") }
     }
 
     @JavascriptInterface fun setDarkBars(dark: Boolean) = runOnUiThread {
@@ -209,7 +283,9 @@ class MainActivity : TauriActivity() {
       return JSONObject()
         .put("localNetwork", Build.VERSION.SDK_INT < 37 || has(LOCAL_NETWORK))
         .put("notifications", androidx.core.app.NotificationManagerCompat.from(this@MainActivity).areNotificationsEnabled())
-        .put("battery", pm.isIgnoringBatteryOptimizations(packageName)).toString()
+        .put("battery", pm.isIgnoringBatteryOptimizations(packageName))
+        .put("storage", if (Build.VERSION.SDK_INT >= 30) android.os.Environment.isExternalStorageManager() else has(Manifest.permission.READ_EXTERNAL_STORAGE))
+        .toString()
     }
 
     /** Asks for the permission, or opens the app's settings once Android no longer shows the prompt. */
@@ -327,7 +403,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
-    multicastLock?.release()
+    multicastLock?.let { if (it.isHeld) it.release() }
     super.onDestroy()
   }
 
@@ -344,6 +420,7 @@ class MainActivity : TauriActivity() {
           val dir = File(cacheDir, "shared/${System.currentTimeMillis()}").apply { mkdirs() }
           val f = File(dir, "Shared text.txt").apply { writeText(text) }
           appendInbox(listOf(f.absolutePath))
+          intent.action = null
           return
         }
       }
@@ -381,5 +458,7 @@ class MainActivity : TauriActivity() {
     if (paths.isEmpty()) return
     val dir = File(cacheDir, "shared").apply { mkdirs() }
     File(dir, "inbox.txt").appendText(paths.joinToString("\n", postfix = "\n"))
+    // Before the app is up it looks into the inbox by itself.
+    try { if (GigaNotify.alive) GigaNotify.nativeShared() } catch (e: UnsatisfiedLinkError) { }
   }
 }

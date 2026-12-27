@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Copy, MessageCircle, Pencil, QrCode, RotateCw, Search, Send, Share2, Trash2, UserPlus, Upload, ChevronRight } from "lucide-react";
+import { Camera, Copy, MessageCircle, Pencil, QrCode, RotateCw, Search, Send, Share2, Star, Trash2, UserPlus, Upload, ChevronRight } from "lucide-react";
 import type { Friend, P2pStatus, Peer, Presence } from "../lib/api";
 import { useT, type T } from "../lib/i18n";
 import { item, spring, swap } from "../lib/motion";
 import { Avatar } from "../components/Avatar";
+import { PicturePicker } from "../components/PicturePicker";
 import { DialogHead, Modal } from "../components/Modal";
 import { DrawnCheck } from "../components/Seal";
 import type { AddTab } from "../components/AddFriendDialog";
@@ -22,6 +23,11 @@ interface Props {
   onSend: (target: string) => void;
   onChat: (id: string) => void;
   onAgain: (f: Friend) => void;
+  onClose: (f: Friend, close: boolean) => void;
+  /** Our own picture (hash), and changing it or the one we show for a friend. */
+  myPicture?: string | null;
+  onMyPicture: (data: string | null) => void;
+  onFriendPicture: (f: Friend, data: string | null) => void;
 }
 
 /** What to say about how a friend can be reached. */
@@ -41,6 +47,8 @@ export function FriendsView(p: Props) {
   const [copied, setCopied] = useState(false);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState<string | null>(null);
+  // Whose picture is being chosen: "me" or a friend's id.
+  const [picking, setPicking] = useState<string | null>(null);
   const near = (id: string) => peers.some(x => x.p2p_id === id);
   const isOn = (id: string) => near(id) || !!presence[id]?.online;
 
@@ -52,16 +60,21 @@ export function FriendsView(p: Props) {
     else await navigator.clipboard.writeText(text).then(flash).catch(() => {});
   };
 
+  const wanted = query.trim().toLocaleLowerCase();
   const shown = friends
-    .filter(f => f.display_name.toLowerCase().includes(query.trim().toLowerCase()))
-    .sort((a, b) => Number(isOn(b.id)) - Number(isOn(a.id)) || a.display_name.localeCompare(b.display_name));
+    .filter(f => [f.display_name, f.real_name ?? ""].some(n => n.toLocaleLowerCase().includes(wanted)))
+    .sort((a, b) => Number(!!b.close) - Number(!!a.close) || Number(isOn(b.id)) - Number(isOn(a.id)) || a.display_name.localeCompare(b.display_name));
   const fresh = peers.filter(x => x.p2p_id && !friends.some(f => f.id === x.p2p_id));
   const current = friends.find(f => f.id === open);
+  const pictured = friends.find(f => f.id === picking);
 
   return (
     <div className="page">
       <motion.section className="profile" {...item(0)}>
-        <Avatar id={p2p.friend_code ?? myName} name={myName} size={64} />
+        <button className="avatar-edit" onClick={() => setPicking("me")} title={t("yourPicture")} aria-label={t("yourPicture")}>
+          <Avatar id={p2p.friend_code ?? myName} name={myName} size={64} picture={p.myPicture ?? null} />
+          <i><Camera /></i>
+        </button>
         <div className="grow">
           <h1 className="ellipsis">{myName}</h1>
           <p className={`status ${p2p.error ? "bad" : p2p.online ? "ok" : ""}`}><i />{p2p.error ?? t(p2p.online ? "reachable" : p2p.friend_code ? "reachableLan" : "connecting")}</p>
@@ -95,7 +108,7 @@ export function FriendsView(p: Props) {
           )}
         </AnimatePresence>
 
-        {friends.length > 5 && (
+        {friends.length > 1 && (
           <div className="search">
             <Search />
             <input className="input" type="search" enterKeyHint="search" placeholder={t("searchFriends")} aria-label={t("searchFriends")} value={query} onChange={e => setQuery(e.target.value)} />
@@ -107,6 +120,8 @@ export function FriendsView(p: Props) {
             <b>{t("noFriends")}</b>
             <p>{t("noFriendsHint")}</p>
           </motion.div>
+        ) : shown.length === 0 ? (
+          <motion.div className="empty" {...item(0)}><b>{t("noMatch", { q: query.trim() })}</b></motion.div>
         ) : (
           <div className="list">
             <AnimatePresence mode="popLayout">
@@ -118,7 +133,7 @@ export function FriendsView(p: Props) {
                     <button className="row-main" onClick={() => setOpen(f.id)}>
                       {over ? <span className="avatar plain"><Upload /></span> : <Avatar id={f.id} name={f.display_name} online={near(f.id) ? true : presence[f.id]?.online ?? null} />}
                       <span className="grow">
-                        <b className="ellipsis">{f.display_name}</b>
+                        <b className="named"><span className="ellipsis">{f.display_name}</span>{f.close && <Star className="close-star" role="img" aria-label={t("closeFriend")} />}</b>
                         <small className={`tone-${r.tone}`}>{r.text}</small>
                       </span>
                     </button>
@@ -138,38 +153,52 @@ export function FriendsView(p: Props) {
         )}
       </section>
 
-      <FriendDialog {...p} friend={current} near={!!current && near(current.id)} onClose={() => setOpen(null)} />
+      <FriendDialog {...p} friend={current} near={!!current && near(current.id)} onDone={() => setOpen(null)} onPicture={id => { setOpen(null); setPicking(id); }} />
+      <PicturePicker open={picking !== null} title={picking === "me" ? t("yourPicture") : pictured?.display_name ?? ""}
+        sub={t(picking === "me" ? "yourPictureSub" : "friendPictureSub")}
+        removable={picking === "me" ? !!p.myPicture : !!pictured?.photo} onClose={() => setPicking(null)}
+        onSave={data => { if (picking === "me") p.onMyPicture(data); else if (pictured) p.onFriendPicture(pictured, data); setPicking(null); }} />
     </div>
   );
 }
 
-function FriendDialog({ friend, near, presence, onClose, onRename, onRemove, onSend, onChat }: Props & { friend?: Friend; near: boolean; onClose: () => void }) {
+function FriendDialog({ friend, near, presence, onDone, onRename, onRemove, onSend, onChat, onClose, onPicture }: Props & { friend?: Friend; near: boolean; onDone: () => void; onPicture: (id: string) => void }) {
   const { t } = useT();
   const [name, setName] = useState<string | null>(null);
   const f = friend;
-  const done = () => { setName(null); onClose(); };
+  const done = () => { setName(null); onDone(); };
   const r = f && reach(t, f, near, presence[f.id]);
   return (
     <Modal open={!!f} onClose={done} label={f?.display_name ?? ""}>
       {f && r && (
         <>
-          <DialogHead title={f.display_name} sub={<span className={`tone-${r.tone}`}>{r.text}</span>} onClose={done} lead={<Avatar id={f.id} name={f.display_name} size={56} online={near ? true : presence[f.id]?.online ?? null} />} />
+          <DialogHead title={f.display_name} sub={<span className={`tone-${r.tone}`}>{r.text}</span>} onClose={done} lead={
+            <button className="avatar-edit" onClick={() => onPicture(f.id)} title={t("changePicture")} aria-label={t("changePicture")}>
+              <Avatar id={f.id} name={f.display_name} size={72} online={near ? true : presence[f.id]?.online ?? null} />
+              <i><Camera /></i>
+            </button>} />
+          {f.real_name && f.real_name !== f.display_name && <p className="real-name">{t("callsThemselves", { name: f.real_name })}</p>}
           <AnimatePresence mode="popLayout" initial={false}>
             {name === null ? (
               <motion.div key="menu" className="menu-list" initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }} transition={spring}>
                 <button className="btn btn-primary" onClick={() => { done(); onSend(`friend:${f.id}`); }}><Send />{t("sendFiles")}</button>
                 <button className="btn btn-line" onClick={() => { done(); onChat(f.id); }}><MessageCircle />{t("message")}</button>
-                <button className="btn btn-line" onClick={() => setName(f.display_name)}><Pencil />{t("rename")}</button>
+                <button className={`btn btn-line close-toggle ${f.close ? "on" : ""}`} aria-pressed={!!f.close} onClick={() => onClose(f, !f.close)}>
+                  <AnimatePresence mode="popLayout" initial={false}><motion.span key={String(!!f.close)} className="ic-swap" {...swap}><Star /></motion.span></AnimatePresence>
+                  {t(f.close ? "isClose" : "makeClose")}
+                </button>
+                <button className="btn btn-line" onClick={() => setName(f.display_name)}><Pencil />{t("nickname")}</button>
                 <button className="btn btn-danger" onClick={() => { done(); onRemove(f); }}><Trash2 />{t("remove")}</button>
               </motion.div>
             ) : (
               <motion.form key="name" className="menu-list" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} transition={spring}
                 onSubmit={e => { e.preventDefault(); onRename(f, name.trim()); setName(null); }}>
-                <label className="field"><span>{t("name")}</span>
-                  <input className="input" autoFocus maxLength={40} enterKeyHint="done" value={name} onChange={e => setName(e.target.value)} /></label>
+                <label className="field"><span>{t("nickname")}</span>
+                  <input className="input" autoFocus maxLength={40} enterKeyHint="done" placeholder={f.real_name ?? ""} value={name} onChange={e => setName(e.target.value)} /></label>
+                {f.real_name && <p className="hint">{t("nicknameHint")}</p>}
                 <div className="btn-row">
                   <button type="button" className="btn btn-line" onClick={() => setName(null)}>{t("cancel")}</button>
-                  <button className="btn btn-primary" disabled={!name.trim()}>{t("save")}</button>
+                  <button className="btn btn-primary" disabled={!name.trim() && !f.real_name}>{t("save")}</button>
                 </div>
               </motion.form>
             )}

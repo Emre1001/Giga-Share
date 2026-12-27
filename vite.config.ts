@@ -11,6 +11,11 @@ export default defineConfig(async () => ({
     preserveSymlinks: true,
   },
 
+  build: {
+    // Audio worklets are loaded as scripts: an inlined data: URL would be refused by the content security policy.
+    assetsInlineLimit: (file: string) => (file.includes("web-noise-suppressor") ? false : undefined),
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

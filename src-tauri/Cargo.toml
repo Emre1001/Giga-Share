@@ -1,6 +1,6 @@
 [package]
 name = "giga-share"
-version = "1.2.1"
+version = "1.2.5"
 description = "Fast file sharing over LAN or encrypted P2P"
 authors = ["Emre1001"]
 license = "GPL-3.0"
@@ -32,6 +32,15 @@ dirs = "6"
 log = "0.4"
 blake3 = "1"
 socket2 = "0.6"
+base64 = "0.22"
+bytes = "1"
+# Encryption: hybrid post-quantum key exchange for TLS, sealed files (secure.rs)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -45,6 +54,7 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+tauri-plugin-global-shortcut = "2"
 
 [profile.release]
 codegen-units = 1

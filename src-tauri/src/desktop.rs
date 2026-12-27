@@ -83,9 +83,9 @@ pub fn text(app: &AppHandle, key: &str, arg: &str) -> String {
         ("de", "wantsSend") => "{} möchte dir etwas senden",
         ("tr", "wantsSend") => "{} sana bir şey göndermek istiyor",
         (_, "wantsSend") => "{} wants to send you something",
-        ("de", "friendReq") => "Freundschaftsanfrage",
-        ("tr", "friendReq") => "Arkadaşlık isteği",
-        (_, "friendReq") => "Friend request",
+        ("de", "friendReq") => "Kontaktanfrage",
+        ("tr", "friendReq") => "Bağlantı isteği",
+        (_, "friendReq") => "Contact request",
         ("de", "wantsAdd") => "{} möchte dich hinzufügen",
         ("tr", "wantsAdd") => "{} seni eklemek istiyor",
         (_, "wantsAdd") => "{} wants to add you",
@@ -98,6 +98,17 @@ pub fn text(app: &AppHandle, key: &str, arg: &str) -> String {
         ("de", "sendingTo") => "Sende an {}",
         ("tr", "sendingTo") => "{} cihazına gönderiliyor",
         (_, "sendingTo") => "Sending to {}",
+        ("de", "call") => "Eingehender Anruf",
+        ("tr", "call") => "Gelen arama",
+        (_, "call") => "Incoming call",
+        ("de", "videoCall") => "Eingehender Videoanruf",
+        ("tr", "videoCall") => "Gelen görüntülü arama",
+        (_, "videoCall") => "Incoming video call",
+        ("tr", "sticker") => "Çıkartma",
+        (_, "sticker") => "Sticker",
+        ("de", "voice") => "Sprachnachricht",
+        ("tr", "voice") => "Sesli mesaj",
+        (_, "voice") => "Voice message",
         ("de", "nFiles") if arg == "1" => "1 Datei",
         ("de", "nFiles") => "{} Dateien",
         ("tr", "nFiles") => "{} dosya",
@@ -115,9 +126,9 @@ pub fn text(app: &AppHandle, key: &str, arg: &str) -> String {
         ("de", "bgTitle") => "Bereit zum Empfangen",
         ("tr", "bgTitle") => "Almaya hazır",
         (_, "bgTitle") => "Ready to receive",
-        ("de", "bgText") => "Geräte im WLAN und Freunde können dir Dateien senden",
-        ("tr", "bgText") => "Wi-Fi'daki cihazlar ve arkadaşlar sana dosya gönderebilir",
-        (_, "bgText") => "Devices on your Wi-Fi and friends can send you files",
+        ("de", "bgText") => "Geräte im WLAN und deine Kontakte können dir Dateien senden",
+        ("tr", "bgText") => "Wi-Fi'daki cihazlar ve kişilerin sana dosya gönderebilir",
+        (_, "bgText") => "Devices on your Wi-Fi and your contacts can send you files",
         ("de", "open") => "Öffnen",
         ("tr", "open") => "Aç",
         (_, "open") => "Open",
@@ -169,7 +180,9 @@ pub fn on_request(app: &AppHandle, id: &str, ev: serde_json::Value, peer: &str, 
     {
         let _ = id;
         notify_if_hidden(app, &title, &body);
-        show_main(app);
+        if app.state::<AppState>().settings().open_on_request {
+            show_main(app);
+        }
     }
 }
 
@@ -189,7 +202,9 @@ pub fn on_friend_request(app: &AppHandle, id: &str, ev: serde_json::Value, name:
     {
         let _ = id;
         notify_if_hidden(app, &title, &body);
-        show_main(app);
+        if app.state::<AppState>().settings().open_on_request {
+            show_main(app);
+        }
     }
 }
 
@@ -207,6 +222,24 @@ pub fn on_message(app: &AppHandle, peer: &str, name: &str, body: &str) {
         let _ = peer;
         let short: String = body.chars().take(180).collect();
         notify_if_hidden(app, name, &short);
+        if app.state::<AppState>().settings().open_on_message {
+            show_main(app);
+        }
+    }
+}
+
+/// An incoming call rings until it is answered.
+pub fn on_call(app: &AppHandle, id: &str, name: &str, video: bool) {
+    let body = text(app, if video { "videoCall" } else { "call" }, "");
+    #[cfg(target_os = "android")]
+    crate::android::ring(app, id, name, &body);
+    #[cfg(desktop)]
+    {
+        let _ = id;
+        notify_if_hidden(app, name, &body);
+        if app.state::<AppState>().settings().open_on_request {
+            show_main(app);
+        }
     }
 }
 
@@ -274,6 +307,9 @@ pub fn on_finished(app: &AppHandle, id: &str, status: &str, path: Option<&str>) 
 pub fn respond(app: &AppHandle, id: &str, accept: bool) {
     if let Some(tx) = app.state::<AppState>().pending.lock().unwrap().remove(id) {
         let _ = tx.send(accept);
+    } else if !accept {
+        // "Decline" on a ringing call.
+        crate::call::end_call(app, id);
     }
 }
 
@@ -452,24 +488,21 @@ mod tests {
     }
 }
 
-/// Android share intent: MainActivity.kt copies shared files into the cache and
-/// appends their paths to `shared/inbox.txt`; we pick them up here.
+/// Android share intent: MainActivity.kt copies shared files into the cache, appends their paths to
+/// `shared/inbox.txt` and calls in; also looked at once at start.
 #[cfg(target_os = "android")]
-pub fn watch_share_inbox(app: AppHandle) {
+pub fn take_share_inbox(app: &AppHandle) {
     let Ok(dir) = app.path().app_cache_dir() else { return };
     let inbox = dir.join("shared").join("inbox.txt");
     let taken = dir.join("shared").join("inbox.taken");
-    std::thread::spawn(move || loop {
-        if std::fs::rename(&inbox, &taken).is_ok() {
-            let files: Vec<String> = std::fs::read_to_string(&taken)
-                .unwrap_or_default()
-                .lines()
-                .filter(|l| !l.is_empty() && Path::new(l).exists())
-                .map(String::from)
-                .collect();
-            let _ = std::fs::remove_file(&taken);
-            handle_files(&app, files);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(700));
-    });
+    if std::fs::rename(&inbox, &taken).is_ok() {
+        let files: Vec<String> = std::fs::read_to_string(&taken)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty() && Path::new(l).exists())
+            .map(String::from)
+            .collect();
+        let _ = std::fs::remove_file(&taken);
+        handle_files(app, files);
+    }
 }

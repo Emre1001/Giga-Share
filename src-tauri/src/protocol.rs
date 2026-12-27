@@ -30,15 +30,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::state::AppState;
+use crate::state::{AppState, Settings};
 
 const MAX_JSON: u32 = 16 << 20;
 const MAX_FILES: usize = 100_000;
+pub(crate) const DECISION_WAIT: Duration = Duration::from_secs(130);
 const TOO_MANY: &str = "Too many files for one transfer. Send them in parts or as an archive.";
 const CHUNK: usize = 256 * 1024;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long an interrupted download waits for the sender to come back before it counts as failed.
-const RESUME_WAIT: Duration = Duration::from_secs(90);
+pub(crate) const RESUME_WAIT: Duration = Duration::from_secs(90);
 const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PROMPTS: usize = 5;
 
@@ -127,7 +128,7 @@ pub struct Top {
     pub size: u64,
 }
 
-fn tops<'a>(files: impl Iterator<Item = (&'a str, u64)>, dirs: &'a [String]) -> Vec<Top> {
+pub(crate) fn tops<'a>(files: impl Iterator<Item = (&'a str, u64)>, dirs: &'a [String]) -> Vec<Top> {
     let mut out: Vec<Top> = Vec::new();
     let mut at: HashMap<&str, usize> = HashMap::new();
     for (name, size, is_dir) in files.map(|(n, s)| (n, s, false)).chain(dirs.iter().map(|d| (d.as_str(), 0, true))) {
@@ -146,12 +147,12 @@ fn tops<'a>(files: impl Iterator<Item = (&'a str, u64)>, dirs: &'a [String]) -> 
     out
 }
 
-fn manifest_tops(m: &Manifest) -> Vec<Top> {
+pub(crate) fn manifest_tops(m: &Manifest) -> Vec<Top> {
     tops(m.files.iter().map(|f| (f.name.as_str(), f.size)), &m.dirs)
 }
 
 /// "Holiday", or "Holiday + 2" for several things.
-fn title(tops: &[Top]) -> String {
+pub(crate) fn title(tops: &[Top]) -> String {
     match tops {
         [] => String::new(),
         [one] => one.name.clone(),
@@ -164,7 +165,7 @@ pub fn millis(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
 }
 
 /// Best effort: a file with a new date is still the right file.
-fn set_mtime(path: &Path, ms: Option<u64>) {
+pub(crate) fn set_mtime(path: &Path, ms: Option<u64>) {
     use std::time::SystemTime;
     let Some(t) = ms.and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))) else { return };
     // The value comes from the other side: nothing from the future.
@@ -212,6 +213,8 @@ pub struct Job<'a> {
     pub via: Via,
     pub secure: bool,
     pub proto: u8,
+    /// Sends started together share this; the UI shows them as one.
+    pub group: Option<&'a str>,
 }
 
 /// An error, and whether reconnecting can help.
@@ -243,17 +246,19 @@ pub struct Session {
 }
 
 #[derive(Serialize, Clone)]
-struct StartedEvent<'a> {
-    id: &'a str,
-    direction: &'a str,
-    peer: &'a str,
-    via: Via,
-    secure: bool,
-    file_name: String,
-    file_count: usize,
+pub(crate) struct StartedEvent<'a> {
+    pub id: &'a str,
+    pub direction: &'a str,
+    pub peer: &'a str,
+    pub via: Via,
+    pub secure: bool,
+    pub file_name: String,
+    pub file_count: usize,
     /// The whole transfer is one folder (then `file_name` is its name).
-    folder: bool,
-    total: u64,
+    pub folder: bool,
+    pub total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<&'a str>,
 }
 
 #[derive(Serialize, Clone)]
@@ -268,6 +273,8 @@ struct ProgressEvent<'a> {
     /// Which file is on its way, counted from 1, and its name.
     index: usize,
     file: &'a str,
+    /// Receiving from several devices at once: how many.
+    sources: u8,
 }
 
 #[derive(Serialize, Clone)]
@@ -297,7 +304,7 @@ struct FinishedEvent<'a> {
 }
 
 /// Emits `transfer_started` and remembers it for UIs that start later.
-fn started(app: &AppHandle, ev: StartedEvent) {
+pub(crate) fn started(app: &AppHandle, ev: StartedEvent) {
     let v = serde_json::to_value(&ev).unwrap_or_default();
     crate::desktop::on_started(app, ev.id, v);
     let _ = app.emit("transfer_started", ev);
@@ -318,6 +325,7 @@ pub fn send_started(app: &AppHandle, job: &Job, what: &Bundle) {
             file_count: what.files.len(),
             folder: matches!(&tops[..], [one] if one.folder),
             total: what.size(),
+            group: job.group,
         },
     );
 }
@@ -454,7 +462,7 @@ pub fn sanitize_name(name: &str) -> Option<PathBuf> {
 }
 
 /// `file.txt` → `file (1).txt` if taken.
-fn unique_path(path: &Path) -> PathBuf {
+pub(crate) fn unique_path(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();
     }
@@ -466,7 +474,7 @@ fn unique_path(path: &Path) -> PathBuf {
         .unwrap()
 }
 
-async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, v: &T) -> Result<(), Fail> {
+pub(crate) async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, v: &T) -> Result<(), Fail> {
     let data = serde_json::to_vec(v).map_err(|e| e.to_string())?;
     if data.len() > MAX_JSON as usize {
         return Err(TOO_MANY.into());
@@ -476,7 +484,7 @@ async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, v: &T) -> Re
     w.flush().await.map_err(net)
 }
 
-async fn read_json<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(r: &mut R) -> Result<T, Fail> {
+pub(crate) async fn read_json<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(r: &mut R) -> Result<T, Fail> {
     let len = r.read_u32().await.map_err(net)?;
     if len > MAX_JSON {
         return Err("Protocol error: message too large".into());
@@ -490,7 +498,7 @@ async fn read_json<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(r: &mut
     serde_json::from_slice(&buf).map_err(|e| format!("Protocol error: {e}").into())
 }
 
-fn net(e: std::io::Error) -> Fail {
+pub(crate) fn net(e: std::io::Error) -> Fail {
     let msg = match e.kind() {
         std::io::ErrorKind::UnexpectedEof => "Connection closed by peer".into(),
         _ => format!("Connection lost: {e}"),
@@ -498,7 +506,7 @@ fn net(e: std::io::Error) -> Fail {
     Fail { msg, retry: true }
 }
 
-struct Progress<'a> {
+pub(crate) struct Progress<'a> {
     app: &'a AppHandle,
     id: &'a str,
     link: Option<&'a dyn Link>,
@@ -511,22 +519,23 @@ struct Progress<'a> {
     index: usize,
     count: usize,
     file: String,
+    pub sources: u8,
 }
 
 impl<'a> Progress<'a> {
-    fn new(app: &'a AppHandle, id: &'a str, link: Option<&'a dyn Link>, total: u64, done: u64, count: usize) -> Self {
+    pub(crate) fn new(app: &'a AppHandle, id: &'a str, link: Option<&'a dyn Link>, total: u64, done: u64, count: usize) -> Self {
         let now = Instant::now();
-        let p = Self { app, id, link, total, done, last_emit: now, last_bytes: done, speed: 0.0, last_native: now, index: 0, count, file: String::new() };
+        let p = Self { app, id, link, total, done, last_emit: now, last_bytes: done, speed: 0.0, last_native: now, index: 0, count, file: String::new(), sources: 0 };
         p.emit();
         p
     }
 
-    fn next_file(&mut self, name: &str) {
+    pub(crate) fn next_file(&mut self, name: &str) {
         self.index += 1;
         self.file = clean_text(name, 300);
     }
 
-    fn add(&mut self, n: u64) {
+    pub(crate) fn add(&mut self, n: u64) {
         self.done += n;
         let dt = self.last_emit.elapsed().as_secs_f64();
         if dt >= 0.2 {
@@ -542,7 +551,7 @@ impl<'a> Progress<'a> {
         }
     }
 
-    fn emit(&self) {
+    pub(crate) fn emit(&self) {
         let route = self.link.and_then(|l| l.route());
         let _ = self.app.emit("transfer_progress", ProgressEvent {
             id: self.id,
@@ -552,23 +561,24 @@ impl<'a> Progress<'a> {
             route,
             index: self.index,
             file: &self.file,
+            sources: self.sources,
         });
     }
 }
 
 /// Token-bucket-ish limiter: sleeps whenever we are ahead of the allowed rate.
-struct Limiter {
+pub(crate) struct Limiter {
     bytes_per_sec: f64,
     start: Instant,
     bytes: u64,
 }
 
 impl Limiter {
-    fn new(mbps: f64) -> Self {
+    pub(crate) fn new(mbps: f64) -> Self {
         Self { bytes_per_sec: mbps * 1_000_000.0 / 8.0, start: Instant::now(), bytes: 0 }
     }
 
-    async fn wait(&mut self, n: usize) {
+    pub(crate) async fn wait(&mut self, n: usize) {
         if self.bytes_per_sec <= 0.0 {
             return;
         }
@@ -580,7 +590,7 @@ impl Limiter {
     }
 }
 
-fn speed_limit(app: &AppHandle, via: Via) -> f64 {
+pub(crate) fn speed_limit(app: &AppHandle, via: Via) -> f64 {
     let s = app.state::<AppState>().settings();
     match via {
         Via::Lan => s.speed_limit_lan_mbps,
@@ -754,6 +764,12 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<Head, Fail> {
         _ => return Err("Incompatible sender".into()),
     };
     let manifest: Manifest = read_json(r).await?;
+    let (rel, dirs, total) = check_manifest(&manifest)?;
+    Ok(Head { proto, manifest, rel, dirs, total })
+}
+
+/// Remote file list → safe paths of files and empty folders, and the total size.
+pub(crate) fn check_manifest(manifest: &Manifest) -> Result<(Vec<PathBuf>, Vec<PathBuf>, u64), Fail> {
     let count = manifest.files.len() + manifest.dirs.len();
     if count == 0 || count > MAX_FILES || manifest.session.len() > 64 {
         return Err("Protocol error: bad file list".into());
@@ -762,7 +778,7 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<Head, Fail> {
     let rel = manifest.files.iter().map(|f| safe(&f.name)).collect::<Result<Vec<_>, _>>()?;
     let dirs = manifest.dirs.iter().map(safe).collect::<Result<Vec<_>, _>>()?;
     let total = manifest.files.iter().try_fold(0u64, |a, f| a.checked_add(f.size)).ok_or("Protocol error: bad sizes")?;
-    Ok(Head { proto, manifest, rel, dirs, total })
+    Ok((rel, dirs, total))
 }
 
 /// Handles one incoming connection from the first byte to the end. Returns whether it ended in order.
@@ -835,32 +851,16 @@ where
     let v4 = proto >= 4;
     let state = app.state::<AppState>();
     let settings = state.settings();
-    let peer = match src.peer.as_str() {
-        "" => Some(clean_text(&manifest.sender_name, 40)).filter(|n| !n.is_empty()).unwrap_or_else(|| "?".into()),
-        p => p.to_string(),
-    };
-    let auto = match src.via {
-        // Without encryption anyone on the network could pretend to be any device: always ask.
-        Via::Lan => settings.auto_accept_lan && src.secure,
-        Via::Online => settings.auto_accept_online && src.known,
-    };
-    let accepted = if resumed || auto {
+    let peer = display_peer(src, &manifest);
+    let accepted = if resumed {
         true
     } else {
-        if state.requests.lock().unwrap().len() >= MAX_PROMPTS {
-            let _ = w.write_u8(0).await;
-            let _ = w.shutdown().await;
-            return Ok(Outcome::Rejected);
-        }
-        let rx = ask(app, id, &peer, src, &manifest, total);
         let mut probe = [0u8; 1];
-        let decision = tokio::select! {
-            d = tokio::time::timeout(DECISION_TIMEOUT, rx) => Some(matches!(d, Ok(Ok(true)))),
-            // The sender sends nothing while waiting, so any read result means it gave up.
-            _ = r.read(&mut probe) => None,
+        // The sender sends nothing while waiting, so any read result means it gave up.
+        let gone = async {
+            let _ = r.read(&mut probe).await;
         };
-        crate::desktop::request_closed(app, id);
-        match decision {
+        match decide(app, id, &peer, src, &manifest, total, gone).await {
             Some(d) => d,
             None => return Ok(Outcome::Cancelled),
         }
@@ -941,6 +941,7 @@ where
             file_count: manifest.files.len(),
             folder: matches!(&tops[..], [one] if one.folder),
             total,
+            group: None,
         },
     );
     let mut progress = Progress::new(app, id, src.closed.as_deref(), total, offsets.iter().sum(), manifest.files.len());
@@ -1029,6 +1030,43 @@ where
     Ok(Outcome::Done(shown))
 }
 
+/// What to call the other side: the name we know them by, else what they call themselves.
+pub(crate) fn display_peer(src: &Source, manifest: &Manifest) -> String {
+    match src.peer.as_str() {
+        "" => Some(clean_text(&manifest.sender_name, 40)).filter(|n| !n.is_empty()).unwrap_or_else(|| "?".into()),
+        p => p.to_string(),
+    }
+}
+
+/// Without encryption anyone on the network could pretend to be any device: then we always ask.
+fn auto_accepts(settings: &Settings, src: &Source, close: bool) -> bool {
+    let by_kind = match src.via {
+        Via::Lan => settings.auto_accept_lan && src.secure,
+        Via::Online => settings.auto_accept_online && src.known,
+    };
+    by_kind || (close && src.secure && settings.auto_accept_close)
+}
+
+/// Accept or not: by the settings, else by asking. `None` when the sender gave up (`gone`) first.
+pub(crate) async fn decide(app: &AppHandle, id: &str, peer: &str, src: &Source, manifest: &Manifest, total: u64, gone: impl Future<Output = ()>) -> Option<bool> {
+    let state = app.state::<AppState>();
+    let settings = state.settings();
+    let friend = src.peer_id.as_deref().and_then(|id| state.friend(id));
+    if auto_accepts(&settings, src, friend.is_some_and(|f| f.close)) {
+        return Some(true);
+    }
+    if state.requests.lock().unwrap().len() >= MAX_PROMPTS {
+        return Some(false);
+    }
+    let rx = ask(app, id, peer, src, manifest, total);
+    let decision = tokio::select! {
+        d = tokio::time::timeout(DECISION_TIMEOUT, rx) => Some(matches!(d, Ok(Ok(true)))),
+        _ = gone => None,
+    };
+    crate::desktop::request_closed(app, id);
+    decision
+}
+
 /// Shows the accept/decline prompt (UI, notification) and returns the channel the answer arrives on.
 fn ask(app: &AppHandle, id: &str, peer: &str, src: &Source, manifest: &Manifest, total: u64) -> oneshot::Receiver<bool> {
     let (tx, rx) = oneshot::channel();
@@ -1059,15 +1097,15 @@ fn ask(app: &AppHandle, id: &str, peer: &str, src: &Source, manifest: &Manifest,
 }
 
 /// `.part` files in use, released when the transfer ends.
-struct Parts<'a> {
-    app: &'a AppHandle,
-    taken: Vec<PathBuf>,
+pub(crate) struct Parts<'a> {
+    pub app: &'a AppHandle,
+    pub taken: Vec<PathBuf>,
 }
 
 impl Parts<'_> {
     /// The same sender, name and size gets the same `.part` again (that is what makes resuming possible),
     /// unless another running transfer is writing to it.
-    fn claim(&mut self, target: &Path, key: &str, f: &FileEntry) -> PathBuf {
+    pub(crate) fn claim(&mut self, target: &Path, key: &str, f: &FileEntry) -> PathBuf {
         let state = self.app.state::<AppState>();
         let mut busy = state.busy_parts.lock().unwrap();
         let mut path = part_path(target, key, f);
@@ -1089,7 +1127,7 @@ impl Drop for Parts<'_> {
     }
 }
 
-fn part_path(target: &Path, key: &str, f: &FileEntry) -> PathBuf {
+pub(crate) fn part_path(target: &Path, key: &str, f: &FileEntry) -> PathBuf {
     let tag = blake3::hash(format!("{key}|{}|{}", f.name, f.size).as_bytes()).to_hex();
     let name: String = target.file_name().unwrap_or_default().to_string_lossy().chars().take(48).collect();
     target.with_file_name(format!("{name}.{}.part", &tag[..10]))
@@ -1097,7 +1135,7 @@ fn part_path(target: &Path, key: &str, f: &FileEntry) -> PathBuf {
 
 /// Windows: tag as "from the internet", so SmartScreen and Office treat received files with care.
 #[allow(unused_variables)]
-fn mark_from_network(path: &Path) {
+pub(crate) fn mark_from_network(path: &Path) {
     #[cfg(windows)]
     {
         let mut ads = path.as_os_str().to_os_string();
@@ -1107,7 +1145,7 @@ fn mark_from_network(path: &Path) {
 }
 
 #[cfg(windows)]
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -1121,7 +1159,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1130,6 +1168,21 @@ fn free_space(dir: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn who_may_send_without_asking() {
+        let src = |via, secure, known| Source { peer: String::new(), key: String::new(), peer_id: None, via, known, secure, closed: None };
+        let mut s = Settings::default();
+        assert!(!auto_accepts(&s, &src(Via::Online, true, true), false));
+        assert!(auto_accepts(&s, &src(Via::Online, true, true), true), "a close friend");
+        assert!(auto_accepts(&s, &src(Via::Lan, true, false), true));
+        assert!(!auto_accepts(&s, &src(Via::Lan, false, false), true), "unencrypted: nothing proves who it is");
+        s.auto_accept_close = false;
+        assert!(!auto_accepts(&s, &src(Via::Online, true, true), true));
+        s.auto_accept_lan = true;
+        assert!(auto_accepts(&s, &src(Via::Lan, true, false), false));
+        assert!(!auto_accepts(&s, &src(Via::Lan, false, false), false));
+    }
+
     use super::*;
 
     #[test]

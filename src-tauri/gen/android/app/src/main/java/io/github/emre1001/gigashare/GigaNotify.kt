@@ -5,11 +5,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.UiModeManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.MediaScannerConnection
+import android.media.RingtoneManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -39,6 +45,7 @@ object GigaNotify {
   private const val CH_MESSAGES = "messages"
   private const val CH_TRANSFERS = "transfers"
   private const val CH_RESULTS = "results"
+  private const val CH_CALLS = "calls"
   const val CH_BACKGROUND = "background"
   const val SERVICE_NOTIFICATION = 1
   private const val PAUSED_NOTIFICATION = 2
@@ -51,6 +58,42 @@ object GigaNotify {
   @JvmStatic external fun nativeMarkRead(peer: String)
   @JvmStatic external fun nativeStopBackground()
   @JvmStatic external fun nativeRescan()
+  /** Files arrived through "Share": Rust picks them up, nothing has to poll for them. */
+  @JvmStatic external fun nativeShared()
+  /** A slower search while the screen is off saves battery. */
+  @JvmStatic external fun nativeScreen(on: Boolean)
+
+  /** Set while a call runs, so that the service is allowed to use microphone and camera. */
+  @Volatile var inCall = false
+    private set
+  @Volatile var callVideo = false
+    private set
+
+  fun isTv(ctx: Context): Boolean {
+    val ui = ctx.getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+    return ui.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+      ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+  }
+
+  /** For Rust, which calls static methods with a string. */
+  @Keep
+  @JvmStatic
+  fun tv(context: Context, unused: String): Boolean = isTv(context)
+
+  /** Starts or ends the microphone / camera part of the foreground service. */
+  fun call(ctx: Context, on: Boolean, video: Boolean) {
+    inCall = on
+    callVideo = video
+    val p = prefs(ctx)
+    val i = Intent(ctx, GigaService::class.java)
+      .putExtra("title", p.getString("svcTitle", "Giga-Share")).putExtra("text", p.getString("svcText", ""))
+      .putExtra("stop", p.getString("svcStop", ""))
+    try {
+      if (on || p.getBoolean("on", false)) ContextCompat.startForegroundService(ctx, i) else ctx.stopService(i)
+    } catch (e: Exception) {
+      // Not allowed from the background: the call still works while the app is on screen.
+    }
+  }
 
   /** The Rust side runs in this process. False when the system restarted us without the app. */
   @Volatile var alive = false
@@ -86,11 +129,13 @@ object GigaNotify {
       "service" -> {
         val on = o.getBoolean("on")
         prefs(ctx).edit().putBoolean("on", on)
-          .putString("title", o.optString("pausedTitle")).putString("text", o.optString("pausedText")).apply()
+          .putString("title", o.optString("pausedTitle")).putString("text", o.optString("pausedText"))
+          .putString("svcTitle", o.optString("title")).putString("svcText", o.optString("text"))
+          .putString("svcStop", o.optString("stop")).apply()
         NotificationManagerCompat.from(ctx).cancel(PAUSED_NOTIFICATION)
         val i = Intent(ctx, GigaService::class.java)
           .putExtra("title", o.optString("title")).putExtra("text", o.optString("text")).putExtra("stop", o.optString("stop"))
-        if (on) ContextCompat.startForegroundService(ctx, i) else ctx.stopService(i)
+        if (on || inCall) ContextCompat.startForegroundService(ctx, i) else ctx.stopService(i)
       }
       "request" -> show(ctx, nid, builder(ctx, CH_REQUESTS, o)
         .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -100,6 +145,15 @@ object GigaNotify {
         .setTimeoutAfter(120_000)
         .addAction(0, o.optString("decline"), action(ctx, "decline", id))
         .addAction(0, o.optString("accept"), action(ctx, "accept", id)))
+      "call" -> show(ctx, nid, builder(ctx, CH_CALLS, o)
+        .setPriority(NotificationCompat.PRIORITY_MAX)
+        .setCategory(NotificationCompat.CATEGORY_CALL)
+        .setSilent(inFront)
+        .setOngoing(true)
+        .setTimeoutAfter(45_000)
+        .setContentIntent(answerCall(ctx, id, false))
+        .addAction(0, o.optString("decline"), action(ctx, "decline", id))
+        .addAction(0, o.optString("accept"), answerCall(ctx, id, true)))
       "message" -> if (!inFront) synchronized(chats) {
         val peer = o.getString("peer")
         chatInfo[peer] = o
@@ -273,6 +327,14 @@ object GigaNotify {
     return PendingIntent.getActivity(ctx, chat?.hashCode() ?: 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
   }
 
+  /** Answering needs the screen (microphone, camera), so it opens the app. */
+  private fun answerCall(ctx: Context, id: String, accept: Boolean): PendingIntent {
+    val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)!!
+      .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    if (accept) launch.putExtra("answer", id)
+    return PendingIntent.getActivity(ctx, (id + accept).hashCode(), launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+  }
+
   fun action(ctx: Context, act: String, id: String): PendingIntent {
     val i = Intent(ctx, GigaActionReceiver::class.java).setAction(act).putExtra("id", id)
     return PendingIntent.getBroadcast(ctx, (act + id).hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -300,6 +362,11 @@ object GigaNotify {
   private fun channels(ctx: Context) {
     if (channelsMade || Build.VERSION.SDK_INT < 26) return
     val nm = ctx.getSystemService(NotificationManager::class.java)
+    val calls = NotificationChannel(CH_CALLS, ctx.getString(R.string.ch_calls), NotificationManager.IMPORTANCE_HIGH)
+    calls.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+      AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
+    calls.enableVibration(true)
+    nm.createNotificationChannel(calls)
     nm.createNotificationChannel(NotificationChannel(CH_REQUESTS, ctx.getString(R.string.ch_requests), NotificationManager.IMPORTANCE_HIGH))
     nm.createNotificationChannel(NotificationChannel(CH_MESSAGES, ctx.getString(R.string.ch_messages), NotificationManager.IMPORTANCE_HIGH))
     nm.createNotificationChannel(NotificationChannel(CH_RESULTS, ctx.getString(R.string.ch_results), NotificationManager.IMPORTANCE_DEFAULT))
@@ -355,11 +422,21 @@ class GigaService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  /** With the screen off the Wi-Fi chip may sleep: devices that know us still reach us directly. */
+  private val screen = object : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+      val on = i.action == Intent.ACTION_SCREEN_ON
+      multicast?.let { if (on) it.acquire() else if (it.isHeld) it.release() }
+      try { if (GigaNotify.alive) GigaNotify.nativeScreen(on) } catch (e: UnsatisfiedLinkError) { }
+    }
+  }
+
   override fun onCreate() {
     super.onCreate()
     // Discovery broadcasts are dropped without it, also while the activity is gone.
     multicast = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
       .createMulticastLock("giga-share-service").apply { setReferenceCounted(false); acquire() }
+    registerReceiver(screen, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF) })
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -377,14 +454,25 @@ class GigaService : Service() {
       .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
       .addAction(0, intent.getStringExtra("stop"), GigaNotify.action(this, "stop", "service"))
       .build()
-    if (Build.VERSION.SDK_INT >= 29) startForeground(GigaNotify.SERVICE_NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-    else startForeground(GigaNotify.SERVICE_NOTIFICATION, n)
+    if (Build.VERSION.SDK_INT >= 29) {
+      var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+      if (GigaNotify.inCall && Build.VERSION.SDK_INT >= 30) {
+        type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (GigaNotify.callVideo) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+      }
+      try {
+        startForeground(GigaNotify.SERVICE_NOTIFICATION, n, type)
+      } catch (e: SecurityException) { // microphone or camera not granted
+        startForeground(GigaNotify.SERVICE_NOTIFICATION, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+      }
+    } else startForeground(GigaNotify.SERVICE_NOTIFICATION, n)
     // Sticky, so a system kill brings us back far enough to tell the user (see above).
     return START_STICKY
   }
 
   override fun onDestroy() {
-    multicast?.release()
+    unregisterReceiver(screen)
+    multicast?.let { if (it.isHeld) it.release() }
     super.onDestroy()
   }
 }

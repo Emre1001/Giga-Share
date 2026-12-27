@@ -1,6 +1,6 @@
 //! LAN entry points. Current versions talk to each other over the encrypted P2P endpoint, dialled directly
-//! at the peer's LAN address. The plain TCP server only remains for versions before 1.2, and can be turned off
-//! (`lan_encrypted_only`).
+//! at the peer's LAN address. The plain TCP server only remains for versions before 1.2 and runs only when
+//! they are allowed (`lan_allow_old`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +22,7 @@ pub fn restart_server(app: &AppHandle) {
     }
     *state.lan_error.lock().unwrap() = None;
     let s = state.settings();
-    if s.lan_encrypted_only {
+    if !s.lan_allow_old {
         return;
     }
     let app2 = app.clone();
@@ -74,13 +74,13 @@ fn by_ip(app: &AppHandle, ip: &str) -> Option<Peer> {
     peers.values().find(|e| e.peer.ip == ip).map(|e| e.peer.clone())
 }
 
-pub fn send(app: AppHandle, instance: &str, what: protocol::Bundle) -> Result<String, String> {
+pub fn send(app: AppHandle, instance: &str, what: Arc<protocol::Bundle>, group: Option<String>) -> Result<String, String> {
     let state = app.state::<AppState>();
     let peer = state.peers.lock().unwrap().get(instance).map(|e| e.peer.clone()).ok_or("Device went offline")?;
     if let (Some(id), Some(_)) = (&peer.p2p_id, peer.quic_port) {
-        return crate::p2p::send_files(app.clone(), id.clone(), peer.name.clone(), Via::Lan, what);
+        return crate::p2p::send_files(app.clone(), id.clone(), peer.name.clone(), Via::Lan, what, group);
     }
-    if state.settings().lan_encrypted_only {
+    if !state.settings().lan_allow_old {
         return Err(format!("{} runs an old version without encryption. Update it, or allow old versions in the settings.", peer.name));
     }
     let id = uuid::Uuid::new_v4().to_string();
@@ -92,7 +92,7 @@ pub fn send(app: AppHandle, instance: &str, what: protocol::Bundle) -> Result<St
             .map_err(|e| format!("Cannot connect to {}: {e}", peer.name))?;
         let _ = stream.set_nodelay(true);
         let (r, w) = stream.into_split();
-        let job = protocol::Job { id: &id2, session: "", peer: &peer.name, via: Via::Lan, secure: false, proto: 3 };
+        let job = protocol::Job { id: &id2, session: "", peer: &peer.name, via: Via::Lan, secure: false, proto: 3, group: group.as_deref() };
         protocol::send_started(&app2, &job, &what);
         protocol::send(&app2, BufReader::with_capacity(BUF, r), BufWriter::with_capacity(BUF, w), &job, &what)
             .await

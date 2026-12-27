@@ -5,4 +5,5 @@
     <string name="ch_background">Almaya hazır</string>
     <string name="ch_messages">Mesajlar</string>
     <string name="ch_results">Tamamlanan aktarımlar</string>
+    <string name="ch_calls">Aramalar</string>
 </resources>

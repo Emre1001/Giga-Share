@@ -15,16 +15,16 @@ use crate::friends::{encode_code, Friend, Link as FriendLink};
 use crate::protocol::{self, clean_text, Bundle, Source, Via};
 use crate::state::AppState;
 
-const ALPN: &[u8] = b"giga-share/4";
+pub(crate) const ALPN: &[u8] = b"giga-share/4";
 /// Versions before 1.2.
-const ALPN_OLD: &[u8] = b"giga-share/3";
+pub(crate) const ALPN_OLD: &[u8] = b"giga-share/3";
 const FRIEND_ALPN: &[u8] = b"giga-share/friend/1";
 const PING_ALPN: &[u8] = b"giga-share/ping/2";
 const PING_ALPN_OLD: &[u8] = b"giga-share/ping/1";
 const BUF: usize = 256 * 1024;
 
 /// A connection as the transfer code sees it.
-struct Conn(Connection);
+pub(crate) struct Conn(pub Connection);
 
 impl protocol::Link for Conn {
     fn closed(&self) -> bool {
@@ -36,7 +36,7 @@ impl protocol::Link for Conn {
 }
 
 /// "direct" or "relay" and the round-trip time of the path in use.
-fn route(conn: &Connection) -> Option<(&'static str, u64)> {
+pub(crate) fn route(conn: &Connection) -> Option<(&'static str, u64)> {
     let paths = conn.paths();
     let p = paths.iter().find(|p| p.is_selected())?;
     Some((if p.is_relay() { "relay" } else { "direct" }, p.rtt().as_millis() as u64))
@@ -53,7 +53,7 @@ impl ProtocolHandler for Handler {
         let state = self.app.state::<AppState>();
         let friend = state.friend(&remote).map(|f| f.display_name);
         let nearby = state.nearby(&remote);
-        if friend.is_none() && nearby.is_none() && state.settings().friends_only {
+        if friend.is_none() && nearby.is_none() && !state.mesh.knows(&remote) && state.settings().friends_only {
             log::info!("refused a stranger: {}…", &remote[..8]);
             conn.close(403u32.into(), b"not a friend");
             return Ok(());
@@ -66,7 +66,7 @@ impl ProtocolHandler for Handler {
         let (send, recv) = opened?;
         let src = Source {
             known: friend.is_some(),
-            peer: friend.or(nearby.as_ref().map(|p| p.name.clone())).unwrap_or_default(),
+            peer: friend.or(nearby.as_ref().map(|p| p.name.clone())).or_else(|| state.mesh.member_name(&remote)).unwrap_or_default(),
             key: remote.clone(),
             peer_id: Some(remote),
             via: if nearby.is_some() { Via::Lan } else { Via::Online },
@@ -113,15 +113,21 @@ fn transport() -> QuicTransportConfig {
 async fn bind(app: &AppHandle) -> Result<Router, String> {
     let ep = Endpoint::builder(presets::N0)
         .secret_key(load_or_create_key(app)?)
+        .crypto_provider(crate::secure::provider())
         .transport_config(transport())
         .bind()
         .await
         .map_err(|e| format!("P2P start failed: {e}"))?;
     let files = Handler { app: app.clone() };
+    // Order matters: of what both sides speak, the first one here wins.
     Ok(Router::builder(ep)
+        .accept(crate::swarm::ALPN, crate::swarm::Handler { app: app.clone() })
         .accept(ALPN, files.clone())
         .accept(ALPN_OLD, files)
+        .accept(crate::mesh::ALPN, crate::mesh::Handler { app: app.clone() })
         .accept(crate::messages::ALPN, crate::messages::Handler { app: app.clone() })
+        .accept(crate::call::ALPN, crate::call::Handler { app: app.clone() })
+        .accept(crate::profile::ALPN, crate::profile::Handler { app: app.clone() })
         .accept(FRIEND_ALPN, FriendHandler { app: app.clone() })
         .accept(PING_ALPN, PingHandler)
         .accept(PING_ALPN_OLD, PingHandlerOld)
@@ -177,6 +183,7 @@ async fn upkeep(app: AppHandle) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let mut ids = crate::messages::queued_peers(&app);
+        ids.extend(crate::mesh::waiting_members(&app));
         ids.extend(app.state::<AppState>().friends.lock().unwrap().iter().filter(|f| f.link == FriendLink::Pending).map(|f| f.id.clone()));
         for id in ids {
             tauri::async_runtime::spawn(probe(app.clone(), id));
@@ -214,73 +221,90 @@ pub async fn dial(app: &AppHandle, id_hex: &str, alpn: &[u8], older: &[&[u8]], t
 }
 
 /// Sends files to a friend or nearby device, reconnecting and resuming when the network drops.
-pub fn send_files(app: AppHandle, id_hex: String, peer: String, via: Via, what: Bundle) -> Result<String, String> {
+pub fn send_files(app: AppHandle, id_hex: String, peer: String, via: Via, what: Arc<Bundle>, group: Option<String>) -> Result<String, String> {
     endpoint(&app)?;
     let id = uuid::Uuid::new_v4().to_string();
     let (app2, id2) = (app.clone(), id.clone());
     let fut = async move {
         let session = uuid::Uuid::new_v4().simple().to_string();
-        let mut job = protocol::Job { id: &id2, session: &session, peer: &peer, via, secure: true, proto: 4 };
+        let job = protocol::Job { id: &id2, session: &session, peer: &peer, via, secure: true, proto: 4, group: group.as_deref() };
         protocol::send_started(&app2, &job, &what);
-        let mut failures = 0u32;
-        loop {
-            let err = match dial(&app2, &id_hex, ALPN, &[ALPN_OLD], Duration::from_secs(25)).await {
-                Err(_) if failures == 0 => return Err(format!("{peer} is not reachable. Is Giga-Share open there?")),
-                Err(e) => e,
-                Ok(conn) => {
-                    job.proto = if conn.alpn() == ALPN { 4 } else { 3 };
-                    let link = Conn(conn.clone());
-                    let began = std::time::Instant::now();
-                    let res = match conn.open_bi().await {
-                        Ok((send, recv)) => {
-                            let (r, w) = (BufReader::with_capacity(BUF, recv), BufWriter::with_capacity(BUF, send));
-                            protocol::send_linked(&app2, r, w, &job, &what, Some(&link)).await
-                        }
-                        Err(e) => Err(protocol::Fail { msg: e.to_string(), retry: true }),
-                    };
-                    let reason = conn.close_reason();
-                    match res {
-                        Ok(o) => {
-                            conn.close(0u32.into(), b"done");
-                            return Ok(o);
-                        }
-                        Err(f) => {
-                            if let Some(ConnectionError::ApplicationClosed(c)) = &reason {
-                                return match c.error_code.into_inner() {
-                                    403 => Err(format!("{peer} only accepts friends. Send a friend request first.")),
-                                    _ => Err(format!("{peer} stopped the transfer")),
-                                };
-                            }
-                            if !f.retry || job.proto < 4 {
-                                return Err(f.msg);
-                            }
-                            // It worked for a while: count from the start again.
-                            if began.elapsed() > Duration::from_secs(30) {
-                                failures = 0;
-                            }
-                            f.msg
-                        }
-                    }
-                }
-            };
-            failures += 1;
-            if failures > 8 {
-                return Err(err);
-            }
-            log::warn!("transfer to {}… interrupted ({err}), attempt {failures}", &id_hex[..8]);
-            protocol::reconnecting(&app2, &id2);
-            tokio::time::sleep(Duration::from_secs((1 << failures.min(4)).min(12))).await;
-        }
+        deliver(&app2, &id_hex, job, &what, None).await
     };
     protocol::spawn_transfer(app, id.clone(), fut);
     Ok(id)
 }
 
-pub fn send_to_friend(app: AppHandle, friend_id: &str, what: Bundle) -> Result<String, String> {
+/// The classic one-to-one send, also for receivers that are too old to take part in a group send.
+/// `first`: a connection that already stands.
+pub(crate) async fn deliver(app: &AppHandle, id_hex: &str, mut job: protocol::Job<'_>, what: &Bundle, mut first: Option<Connection>) -> Result<protocol::Outcome, String> {
+    let peer = job.peer;
+    let mut failures = 0u32;
+    loop {
+        let dialled = match first.take() {
+            Some(c) => Ok(c),
+            None => dial(app, id_hex, ALPN, &[ALPN_OLD], Duration::from_secs(25)).await,
+        };
+        let err = match dialled {
+            Err(_) if failures == 0 => return Err(format!("{peer} is not reachable. Is Giga-Share open there?")),
+            Err(e) => e,
+            Ok(conn) => {
+                job.proto = if conn.alpn() == ALPN { 4 } else { 3 };
+                let link = Conn(conn.clone());
+                let began = std::time::Instant::now();
+                let res = match conn.open_bi().await {
+                    Ok((send, recv)) => {
+                        let (r, w) = (BufReader::with_capacity(BUF, recv), BufWriter::with_capacity(BUF, send));
+                        protocol::send_linked(app, r, w, &job, what, Some(&link)).await
+                    }
+                    Err(e) => Err(protocol::Fail { msg: e.to_string(), retry: true }),
+                };
+                let reason = conn.close_reason();
+                match res {
+                    Ok(o) => {
+                        conn.close(0u32.into(), b"done");
+                        return Ok(o);
+                    }
+                    Err(f) => {
+                        if let Some(ConnectionError::ApplicationClosed(c)) = &reason {
+                            return Err(closed_by(peer, c.error_code.into_inner()));
+                        }
+                        if !f.retry || job.proto < 4 {
+                            return Err(f.msg);
+                        }
+                        // It worked for a while: count from the start again.
+                        if began.elapsed() > Duration::from_secs(30) {
+                            failures = 0;
+                        }
+                        f.msg
+                    }
+                }
+            }
+        };
+        failures += 1;
+        if failures > 8 {
+            return Err(err);
+        }
+        log::warn!("transfer to {}… interrupted ({err}), attempt {failures}", &id_hex[..8]);
+        protocol::reconnecting(app, job.id);
+        tokio::time::sleep(Duration::from_secs((1 << failures.min(4)).min(12))).await;
+    }
+}
+
+/// The other side closed the connection on purpose.
+pub(crate) fn closed_by(peer: &str, code: u64) -> String {
+    match code {
+        403 => format!("{peer} only accepts friends. Send a friend request first."),
+        _ => format!("{peer} stopped the transfer"),
+    }
+}
+
+/// Friend or nearby device → where a send would go.
+pub fn target_of(app: &AppHandle, friend_id: &str) -> Result<(String, String, Via), String> {
     let state = app.state::<AppState>();
     let f = state.friend(friend_id).ok_or("Unknown friend")?;
     let via = if state.nearby(friend_id).is_some() { Via::Lan } else { Via::Online };
-    send_files(app.clone(), f.id, f.display_name, via, what)
+    Ok((f.id, f.display_name, via))
 }
 
 // ── Friend requests ─────────────────────────────────────────────────────────
@@ -369,7 +393,7 @@ pub fn upsert_friend(app: &AppHandle, id: &str, name: &str, rename: bool, link: 
             f.clone()
         }
         None => {
-            let f = Friend { id: id.to_string(), display_name: name, added_at: crate::state::now_ms() / 1000, link };
+            let f = Friend { id: id.to_string(), display_name: name, added_at: crate::state::now_ms() / 1000, link, close: false, real_name: None, avatar: None, photo: None, os: None, kind: None };
             list.push(f.clone());
             f
         }
@@ -389,7 +413,7 @@ fn set_link(app: &AppHandle, id: &str, link: FriendLink) {
     }
 }
 
-fn endpoint(app: &AppHandle) -> Result<Endpoint, String> {
+pub(crate) fn endpoint(app: &AppHandle) -> Result<Endpoint, String> {
     app.state::<AppState>()
         .router
         .get()
@@ -498,6 +522,8 @@ async fn probe(app: AppHandle, id: String) {
     let _ = app.emit("presence", ev);
     if online {
         crate::messages::flush(&app, &id);
+        crate::mesh::sync_soon(&app, &id);
+        crate::profile::sync_soon(&app, &id);
         if app.state::<AppState>().friend(&id).is_some_and(|f| f.link == FriendLink::Pending) {
             ask_friend(app, id, false).await;
         }

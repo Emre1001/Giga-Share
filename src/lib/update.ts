@@ -27,6 +27,12 @@ interface GigaNative {
   /** P2P id of the conversation whose notification was tapped, or "". */
   takeChat?(): string;
   pickFolder?(): void;
+  /** Empty when the file was opened, else why not: "noapp", "gone" or a message. */
+  openFile?(path: string): string;
+  isTv?(): boolean;
+  requestStorage?(): void;
+  callActive?(on: boolean, video: boolean): void;
+  takeAnswer?(): string | null;
 }
 type UpdateEvent = { type: "progress"; percent: number } | { type: "handoff" } | { type: "error"; message: string };
 declare global {

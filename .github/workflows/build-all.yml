@@ -1,6 +1,6 @@
 name: Build & release
 
-# Pushing a tag v{version} builds Windows, Linux and Android, signs everything and uploads it to the
+# Pushing a tag v{version} builds Windows, Linux, macOS and Android, signs everything and uploads it to the
 # GitHub release of that tag (created if missing), together with the updater manifest latest.json.
 # Secrets: TAURI_SIGNING_PRIVATE_KEY (contents of ~/.tauri/giga-share.key, no password),
 #          ANDROID_KEYSTORE_B64 (base64 of ~/.android/giga-share-release.p12, alias "gigashare"),
@@ -77,6 +77,38 @@ jobs:
           name: desktop-${{ runner.os }}
           path: out/*
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      # One app for Intel and Apple chips. Signed ad hoc: without an Apple developer account macOS asks
+      # for confirmation at the first start.
+      - name: Build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg out/Giga-Share.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/Giga-Share.dmg
+
   android:
     runs-on: ubuntu-latest
     steps:
@@ -131,7 +163,7 @@ jobs:
           path: out/Giga-Share.apk
 
   release:
-    needs: [desktop, android]
+    needs: [desktop, macos, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

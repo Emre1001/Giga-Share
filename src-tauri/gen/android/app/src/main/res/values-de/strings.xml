@@ -5,4 +5,5 @@
     <string name="ch_background">Empfangsbereit</string>
     <string name="ch_messages">Nachrichten</string>
     <string name="ch_results">Fertige Übertragungen</string>
+    <string name="ch_calls">Anrufe</string>
 </resources>

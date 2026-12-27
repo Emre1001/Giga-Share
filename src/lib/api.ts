@@ -7,12 +7,20 @@ export interface Settings {
   auto_accept_lan: boolean;
   auto_accept_online: boolean;
   friends_only: boolean;
-  lan_encrypted_only: boolean;
+  lan_allow_old: boolean;
+  read_receipts: boolean;
+  auto_accept_close: boolean;
+  /** Own profile picture (hash). */
+  avatar?: string | null;
   lan_hosts: string[];
   speed_limit_lan_mbps: number;
   speed_limit_online_mbps: number;
   minimize_to_tray: boolean;
   context_menu: boolean;
+  open_on_request: boolean;
+  open_on_message: boolean;
+  swarm_help: boolean;
+  setup_done: boolean;
 }
 
 export interface Peer {
@@ -33,6 +41,16 @@ export interface Friend {
   display_name: string;
   added_at: number;
   link: "ok" | "pending" | "declined";
+  /** May send without being asked. */
+  close?: boolean;
+  /** What they call themselves; `display_name` may be our nickname for them. */
+  real_name?: string | null;
+  /** Their profile picture, and one we chose for them instead. */
+  avatar?: string | null;
+  photo?: string | null;
+  /** Their device, for the small symbol on their picture. */
+  os?: string | null;
+  kind?: string | null;
 }
 
 export interface P2pStatus {
@@ -59,7 +77,25 @@ export interface Message {
   at: number;
   read: boolean;
   delivery: "queued" | "sent" | "refused";
+  kind: MessageKind;
+  /** Who wrote it, in a group. */
+  author?: string;
+  media?: Media;
+  reply?: string;
+  reactions?: { by: string; emoji: string; pending?: boolean }[];
+  /** Ours: who has read it. */
+  seen_by?: string[];
 }
+export type MessageKind = "text" | "sticker" | "voice" | "call";
+export interface Media { hash: string; mime: string; ms: number; peaks: number[] }
+export interface NewMedia { data: string; mime: string; ms?: number; peaks?: number[] }
+export interface Group { id: string; name: string; members: { id: string; name: string }[]; rev: number }
+export interface Sticker { hash: string; mime: string }
+export interface CallInfo { id: string; peer: string; name: string; video: boolean; incoming: boolean }
+export interface Relay { ip: string; port: number }
+export interface FileEntry { name: string; path: string; dir: boolean; size: number; mtime: number }
+export interface Listing { path: string; parent: string | null; entries: FileEntry[] }
+export interface Sent { target: string; id: string | null; error: string | null }
 
 export interface Presence {
   id: string;
@@ -84,6 +120,8 @@ export interface StartedTransfer {
   /** All of it is one folder; `file_name` is its name. */
   folder: boolean;
   total: number;
+  /** Sends started together. */
+  group?: string;
 }
 
 export interface Transfer {
@@ -106,6 +144,9 @@ export interface Transfer {
   error?: string;
   path?: string;
   at: number;
+  group?: string;
+  /** Receiving from several devices at once: how many. */
+  sources?: number;
 }
 
 /** A file or folder as it was selected. */
@@ -158,6 +199,11 @@ export interface Bootstrap {
   update_kind: UpdateKind;
   requests: IncomingRequest[];
   active: StartedTransfer[];
+  groups: Group[];
+  stickers: Sticker[];
+  call: CallInfo | null;
+  my_id: string | null;
+  tv: boolean;
 }
 
 export const api = {
@@ -173,7 +219,24 @@ export const api = {
   addFriend: (code: string, name: string) => invoke<Friend>("add_friend", { code, name }),
   removeFriend: (id: string) => invoke("remove_friend", { id }),
   renameFriend: (id: string, name: string) => invoke("rename_friend", { id, name }),
-  sendMessage: (peer: string, text: string) => invoke<Message>("send_message", { peer, text }),
+  setCloseFriend: (id: string, close: boolean) => invoke("set_close_friend", { id, close }),
+  setAvatar: (data: string | null) => invoke<Settings>("set_avatar", { data }),
+  setFriendPhoto: (id: string, data: string | null) => invoke<Friend[]>("set_friend_photo", { id, data }),
+  sendMessage: (peer: string, kind: MessageKind, text: string, reply?: string | null, media?: NewMedia) =>
+    invoke<Message>("send_message", { peer, kind, text, reply: reply ?? null, media: media ?? null }),
+  sendSticker: (peer: string, hash: string, reply?: string | null) => invoke<Message>("send_sticker", { peer, hash, reply: reply ?? null }),
+  react: (peer: string, target: string, emoji: string) => invoke("react", { peer, target, emoji }),
+  media: (hash: string) => invoke<ArrayBuffer>("media", { hash }),
+  stickerAdd: (data: string | null, hash: string | null) => invoke<Sticker[]>("sticker_add", { data, hash }),
+  stickerRemove: (hash: string) => invoke<Sticker[]>("sticker_remove", { hash }),
+  createGroup: (name: string, members: { id: string; name: string }[]) => invoke<Group>("create_group", { name, members }),
+  sendMany: (group: string, deliveries: { target: string; paths: string[] }[]) => invoke<Sent[]>("send_many", { group, deliveries }),
+  listDir: (dir: string | null) => invoke<Listing>("list_dir", { dir }),
+  openFile: (path: string) => invoke<boolean>("open_file", { path }),
+  callStart: (peer: string, video: boolean) => invoke<{ id: string; relay: Relay }>("call_start", { peer, video }),
+  callAccept: (id: string) => invoke<Relay>("call_accept", { id }),
+  callSignal: (id: string, data: unknown) => invoke("call_signal", { id, data }),
+  callEnd: (id: string) => invoke("call_end", { id }),
   markRead: (peer: string) => invoke("mark_read", { peer }),
   deleteChat: (peer: string) => invoke("delete_chat", { peer }),
   openLink: (url: string) => invoke("open_link", { url }),

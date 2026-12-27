@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   FilePlus2, FolderPlus, X, FileText, Folder, RefreshCw, Zap, Lock, LockOpen, ShieldAlert,
-  WifiOff, Network, Upload, UserPlus, Radar,
+  WifiOff, Network, Upload, UserPlus, Radar, Check, Send, SlidersHorizontal, Users, RotateCcw,
 } from "lucide-react";
-import { api, baseName, formatBytes, isSecure, type Friend, type LanStatus, type PathInfo, type Peer, type Presence } from "../lib/api";
+import { api, baseName, formatBytes, isSecure, type Friend, type Group, type LanStatus, type PathInfo, type Peer, type Presence } from "../lib/api";
+import { useBackClose } from "../lib/back";
 import { useT } from "../lib/i18n";
 import { easeOut, item, spring, swap } from "../lib/motion";
 import { useNativeStatus } from "../lib/native";
@@ -14,6 +15,7 @@ import { OsIcon } from "../components/OsIcon";
 import { Ring } from "../components/Ring";
 import { Roll } from "../components/Roll";
 import { DrawnCheck, Seal } from "../components/Seal";
+import { DialogHead, Modal } from "../components/Modal";
 import { Sonar } from "../components/Sonar";
 
 interface Props {
@@ -35,19 +37,76 @@ interface Props {
   onHotspot: () => void;
   onAddHost: () => void;
   onFriends: () => void;
+  groups: Group[];
+  /** Several at once; `own`: selections that differ from the common one. */
+  onSendMany: (targets: string[], own: Record<string, string[]>) => void;
+  onPick: (folder: boolean) => Promise<string[]>;
+  onGroupSend: (g: Group) => void;
 }
+
+/** Holding a tile (or Ctrl / Cmd click, or the right mouse button) starts choosing several. */
+function useHold(onHold: () => void) {
+  const timer = useRef(0);
+  const at = useRef({ x: 0, y: 0 });
+  const held = useRef(false);
+  const stop = () => clearTimeout(timer.current);
+  useEffect(() => stop, []);
+  return {
+    onPointerDown: (e: PointerEvent) => {
+      held.current = false;
+      if (e.button !== 0) return;
+      at.current = { x: e.clientX, y: e.clientY };
+      timer.current = window.setTimeout(() => { held.current = true; navigator.vibrate?.(18); onHold(); }, 420);
+    },
+    onPointerMove: (e: PointerEvent) => { if (Math.hypot(e.clientX - at.current.x, e.clientY - at.current.y) > 10) stop(); },
+    onPointerUp: stop,
+    onPointerCancel: stop,
+    onPointerLeave: stop,
+    onContextMenu: (e: MouseEvent) => { e.preventDefault(); stop(); if (!held.current) { held.current = true; onHold(); } },
+    /** True when this click only ends a hold. */
+    swallow: () => { const h = held.current; held.current = false; return h; },
+  };
+}
+
+interface Pick { picking: boolean; selected: boolean; onPick: (t: string) => void }
 
 export function SendView(p: Props) {
   const { t } = useT();
-  const { peers, friends, presence, tray } = p;
+  const { peers, friends, presence, tray, groups } = p;
   const count = tray.length;
+  const [sel, setSel] = useState<string[]>([]);
+  const [own, setOwn] = useState<Record<string, string[]>>({});
+  const [plan, setPlan] = useState(false);
+  const picking = sel.length > 0;
+  const clear = () => { setSel([]); setOwn({}); setPlan(false); };
+  useBackClose(picking, clear);
+  useEffect(() => {
+    if (!picking || plan) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && clear();
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [picking, plan]);
+  const toggle = (target: string) => setSel(s => (s.includes(target) ? s.filter(x => x !== target) : [...s, target]));
+  const nameOfTarget = (target: string) => {
+    const id = target.slice(target.indexOf(":") + 1);
+    return (target.startsWith("lan:") ? peers.find(x => x.id === id)?.name : friends.find(x => x.id === id)?.display_name) ?? "?";
+  };
+  // Devices that vanished drop out of the choice.
+  useEffect(() => {
+    setSel(s => {
+      const left = s.filter(x => (x.startsWith("lan:") ? peers.some(p => `lan:${p.id}` === x) : friends.some(f => `friend:${f.id}` === x)));
+      return left.length === s.length ? s : left;
+    });
+  }, [peers, friends]);
+  const pickProps = (target: string): Pick => ({ picking, selected: sel.includes(target), onPick: toggle });
+  const send = () => { p.onSendMany(sel, own); clear(); };
   const nearbyIds = new Set(peers.map(x => x.p2p_id));
   const away = friends
     .filter(f => !nearbyIds.has(f.id) && f.link !== "declined")
     .sort((a, b) => Number(presence[b.id]?.online ?? 0) - Number(presence[a.id]?.online ?? 0) || a.display_name.localeCompare(b.display_name));
 
   return (
-    <div className="page">
+    <div className={`page ${picking ? "picking" : ""}`}>
       <Composer {...p} count={count} />
 
       <section className="block" aria-labelledby="h-near">
@@ -65,7 +124,7 @@ export function SendView(p: Props) {
           <AnimatePresence mode="popLayout" initial={false}>
             {peers.map((d, i) => (
               <DeviceTile key={d.id} peer={d} i={i} armed={count > 0} over={p.dropTarget === `lan:${d.id}`}
-                friend={friends.some(f => f.id === d.p2p_id)} onSend={p.onSend} onAddFriend={p.onAddFriend} />
+                friend={friends.some(f => f.id === d.p2p_id)} onSend={p.onSend} onAddFriend={p.onAddFriend} {...pickProps(`lan:${d.id}`)} />
             ))}
           </AnimatePresence>
         </motion.div>
@@ -86,12 +145,73 @@ export function SendView(p: Props) {
           <motion.div className="tiles" layout="position">
             <AnimatePresence mode="popLayout" initial={false}>
               {away.map((f, i) => (
-                <FriendTile key={f.id} friend={f} i={i} armed={count > 0} over={p.dropTarget === `friend:${f.id}`} presence={presence[f.id]} onSend={p.onSend} />
+                <FriendTile key={f.id} friend={f} i={i} armed={count > 0} over={p.dropTarget === `friend:${f.id}`} presence={presence[f.id]} onSend={p.onSend} {...pickProps(`friend:${f.id}`)} />
               ))}
             </AnimatePresence>
           </motion.div>
         )}
+        {(peers.length + away.length > 1) && !picking && <p className="hint">{t("holdHint")}</p>}
       </section>
+
+      {groups.length > 0 && (
+        <section className="block" aria-labelledby="h-groups">
+          <div className="block-head"><h2 id="h-groups">{t("groups")}</h2></div>
+          <div className="tiles">
+            {groups.map((g, i) => (
+              <motion.div key={g.id} className={`tile ${count ? "armed" : ""}`} {...tileMotion(i, false)}>
+                <button className="tile-main" disabled={picking} onClick={() => p.onGroupSend(g)} aria-label={t("sendTo", { name: g.name })}>
+                  <span className="tile-ic"><span className="tile-glyph group"><Users /></span></span>
+                  <b>{g.name}</b>
+                  <small>{t("nMembers", { n: g.members.length })}</small>
+                </button>
+              </motion.div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <AnimatePresence>
+        {picking && (
+          <motion.div className="selbar" role="toolbar" aria-label={t("nSelected", { n: sel.length })}
+            initial={{ opacity: 0, y: 40, scale: 0.94 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 30, scale: 0.96, transition: { duration: 0.18 } }} transition={spring}>
+            <button className="icon-btn" aria-label={t("cancel")} title={t("cancel")} onClick={clear}><X /></button>
+            <b className="grow ellipsis"><Roll value={sel.length} /> {t("selected")}</b>
+            <button className="btn btn-quiet btn-sm" onClick={() => setSel([...peers.map(x => `lan:${x.id}`), ...away.filter(f => presence[f.id]?.online).map(f => `friend:${f.id}`)])}>{t("all")}</button>
+            <button className="btn btn-soft btn-sm" onClick={() => setPlan(true)} aria-haspopup="dialog"><SlidersHorizontal /><span className="label-wide">{t("perDevice")}</span></button>
+            <button className="btn btn-primary" onClick={send}><Send />{t("send")}</button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <Modal open={plan && picking} onClose={() => setPlan(false)} label={t("perDevice")}>
+        <DialogHead title={t("perDevice")} sub={t("perDeviceSub")} onClose={() => setPlan(false)} />
+        <ul className="plan">
+          {sel.map((target, i) => {
+            const mine = own[target];
+            const set = async (folder: boolean) => {
+              const picked = await p.onPick(folder);
+              if (picked.length) setOwn(o => ({ ...o, [target]: [...new Set([...(o[target] ?? []), ...picked])] }));
+            };
+            const name = nameOfTarget(target);
+            return (
+              <motion.li key={target} {...item(i)}>
+                <Avatar id={target.slice(target.indexOf(":") + 1)} name={name} size={40} />
+                <span className="grow">
+                  <b className="ellipsis">{name}</b>
+                  <small className="ellipsis">{mine ? mine.map(f => baseName(f) || "…").join(", ") : count ? t("sameAsAll", { n: count }) : t("nothingChosen")}</small>
+                </span>
+                {mine && <button className="icon-btn" title={t("sameAgain")} aria-label={t("sameAgain")} onClick={() => setOwn(o => { const n = { ...o }; delete n[target]; return n; })}><RotateCcw /></button>}
+                <button className="icon-btn accent" title={t("ownFiles")} aria-label={`${t("ownFiles")}: ${name}`} onClick={() => set(false)}><FilePlus2 /></button>
+                {(p.isDesktop || window.GigaNative?.pickFolder) && <button className="icon-btn" title={t("folder")} aria-label={`${t("folder")}: ${name}`} onClick={() => set(true)}><FolderPlus /></button>}
+              </motion.li>
+            );
+          })}
+        </ul>
+        <div className="btn-row end">
+          <button className="btn btn-line" onClick={() => setPlan(false)}>{t("back")}</button>
+          <button className="btn btn-primary" onClick={send}><Send />{t("send")}</button>
+        </div>
+      </Modal>
     </div>
   );
 }
@@ -209,34 +329,49 @@ const tileMotion = (i: number, over: boolean) => ({
   whileTap: { scale: 0.96 },
 });
 
-function DeviceTile({ peer, i, armed, over, friend, onSend, onAddFriend }: {
+/** The check that marks a chosen tile. */
+function Chosen({ on }: { on: boolean }) {
+  return (
+    <AnimatePresence>
+      {on && <motion.span className="tile-check" initial={{ scale: 0, rotate: -90 }} animate={{ scale: 1, rotate: 0 }} exit={{ scale: 0, transition: { duration: 0.14 } }} transition={spring}><Check /></motion.span>}
+    </AnimatePresence>
+  );
+}
+
+function DeviceTile({ peer, i, armed, over, friend, onSend, onAddFriend, picking, selected, onPick }: Pick & {
   peer: Peer; i: number; armed: boolean; over: boolean; friend: boolean; onSend: (t: string) => void; onAddFriend: (p: Peer) => void;
 }) {
   const { t } = useT();
   const target = `lan:${peer.id}`;
   const secure = isSecure(peer);
+  const { swallow, ...hold } = useHold(() => onPick(target));
   return (
-    <motion.div className={`tile ${armed ? "armed" : ""} ${over ? "over" : ""}`} data-drop={target} {...tileMotion(i, over)}>
-      <button className="tile-main" onClick={() => onSend(target)} aria-label={t("sendTo", { name: peer.name })}>
+    <motion.div className={`tile ${armed ? "armed" : ""} ${over ? "over" : ""} ${selected ? "selected" : ""}`} data-drop={target} {...tileMotion(i, over)}>
+      <Chosen on={selected} />
+      <button className="tile-main" {...hold} aria-pressed={picking ? selected : undefined} aria-label={t("sendTo", { name: peer.name })}
+        onClick={e => { if (swallow()) return; if (picking || e.ctrlKey || e.metaKey) onPick(target); else onSend(target); }}>
         <TileIcon target={target} over={over} secure={secure}><OsIcon os={peer.os_type} type={peer.device_type} size={28} /></TileIcon>
         <b>{peer.name}</b>
         <small className={secure ? "" : "warn"} title={peer.ip}>{secure ? <Lock /> : <LockOpen />}{t(secure ? "encrypted" : "notEncrypted")}</small>
       </button>
-      {peer.p2p_id && !friend && (
+      {peer.p2p_id && !friend && !picking && (
         <button className="tile-side" title={t("addAsFriend")} aria-label={t("addAsFriendName", { name: peer.name })} onClick={() => onAddFriend(peer)}><UserPlus /></button>
       )}
     </motion.div>
   );
 }
 
-function FriendTile({ friend, i, armed, over, presence, onSend }: {
+function FriendTile({ friend, i, armed, over, presence, onSend, picking, selected, onPick }: Pick & {
   friend: Friend; i: number; armed: boolean; over: boolean; presence?: Presence; onSend: (t: string) => void;
 }) {
   const { t } = useT();
   const target = `friend:${friend.id}`;
+  const { swallow, ...hold } = useHold(() => onPick(target));
   return (
-    <motion.div className={`tile ${armed && presence?.online ? "armed" : ""} ${over ? "over" : ""} ${presence && !presence.online ? "dim" : ""}`} data-drop={target} {...tileMotion(i, over)}>
-      <button className="tile-main" onClick={() => onSend(target)} aria-label={t("sendTo", { name: friend.display_name })}>
+    <motion.div className={`tile ${armed && presence?.online ? "armed" : ""} ${over ? "over" : ""} ${selected ? "selected" : ""} ${presence && !presence.online ? "dim" : ""}`} data-drop={target} {...tileMotion(i, over)}>
+      <Chosen on={selected} />
+      <button className="tile-main" {...hold} aria-pressed={picking ? selected : undefined} aria-label={t("sendTo", { name: friend.display_name })}
+        onClick={e => { if (swallow()) return; if (picking || e.ctrlKey || e.metaKey) onPick(target); else onSend(target); }}>
         <TileIcon target={target} over={over}><Avatar id={friend.id} name={friend.display_name} size={52} online={presence ? presence.online : null} /></TileIcon>
         <b>{friend.display_name}</b>
         <small>{t(friend.link === "pending" ? "requestPending" : !presence ? "stChecking" : presence.online ? "stOnline" : "stOffline")}</small>

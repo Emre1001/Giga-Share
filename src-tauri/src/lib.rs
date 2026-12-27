@@ -1,14 +1,20 @@
 #[cfg(target_os = "android")]
 mod android;
+mod call;
 mod commands;
 mod desktop;
 mod discovery;
+mod files;
 mod friends;
 mod hotspot;
+mod mesh;
+mod profile;
+mod secure;
 mod messages;
 mod p2p;
 mod protocol;
 mod state;
+mod swarm;
 mod transfer;
 
 use tauri::Manager;
@@ -34,7 +40,8 @@ pub fn run() {
                 Some(vec!["--minimized"]),
             ))
             .plugin(tauri_plugin_updater::Builder::new().build())
-            .plugin(tauri_plugin_process::init());
+            .plugin(tauri_plugin_process::init())
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     }
     builder
         .plugin(tauri_plugin_dialog::init())
@@ -56,10 +63,7 @@ pub fn run() {
             #[cfg(desktop)]
             desktop::setup(app)?;
             #[cfg(target_os = "android")]
-            {
-                desktop::watch_share_inbox(app.handle().clone());
-                android::init(app.handle());
-            }
+            android::init(app.handle());
 
             let handle = app.handle().clone();
             discovery::start(handle.clone());
@@ -73,11 +77,15 @@ pub fn run() {
             commands::describe_paths,
             commands::send_lan,
             commands::send_online,
+            commands::send_many,
             commands::respond_transfer,
             commands::cancel_transfer,
             commands::add_friend,
             commands::remove_friend,
             commands::rename_friend,
+            commands::set_close_friend,
+            commands::set_friend_photo,
+            commands::set_avatar,
             commands::reveal_file,
             commands::open_releases,
             commands::open_download_folder,
@@ -85,11 +93,23 @@ pub fn run() {
             commands::set_language,
             commands::scan_now,
             commands::send_message,
+            commands::send_sticker,
+            commands::react,
+            commands::media,
+            commands::sticker_add,
+            commands::sticker_remove,
+            commands::create_group,
             commands::mark_read,
             commands::delete_chat,
             commands::open_link,
             commands::hotspot_start,
             commands::hotspot_stop,
+            files::list_dir,
+            files::open_file,
+            call::call_start,
+            call::call_accept,
+            call::call_signal,
+            call::call_end,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Giga-Share")

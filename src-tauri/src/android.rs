@@ -17,7 +17,18 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 
 pub fn init(app: &AppHandle) {
     let _ = APP.set(app.clone());
+    let tv = call("tv", "Z", "", |_, v| v.z()).unwrap_or(false);
+    app.state::<AppState>().tv.store(tv, std::sync::atomic::Ordering::SeqCst);
     service(app);
+    crate::desktop::take_share_inbox(app);
+}
+
+/// An incoming call: a ringing notification with Accept / Decline.
+pub fn ring(app: &AppHandle, id: &str, title: &str, body: &str) {
+    post(json!({
+        "kind": "call", "id": id, "title": title, "text": body,
+        "accept": text(app, "accept", ""), "decline": text(app, "decline", ""),
+    }));
 }
 
 /// Calls the static `GigaNotify.{method}(Context, String)` and reads its result with `read`.
@@ -271,5 +282,22 @@ pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeRescan
     if let Some(app) = APP.get() {
         crate::discovery::scan_now(app);
         crate::p2p::network_changed(app);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeShared(_: JNIEnv, _: JClass) {
+    let Some(app) = APP.get() else { return };
+    // Called from the activity: reading the inbox belongs elsewhere.
+    std::thread::spawn(move || crate::desktop::take_share_inbox(app));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeScreen(_: JNIEnv, _: JClass, on: jboolean) {
+    if let Some(app) = APP.get() {
+        app.state::<AppState>().screen_on.store(on != 0, std::sync::atomic::Ordering::SeqCst);
+        if on != 0 {
+            crate::discovery::scan_now(app);
+        }
     }
 }
