@@ -247,7 +247,8 @@ pub extern "system" fn Java_io_github_emre1001_gigashare_GigaNotify_nativeReply(
     // Called on the main thread: writing the history belongs elsewhere.
     std::thread::spawn(move || {
         crate::messages::mark_read(app, &peer);
-        if let Err(e) = crate::messages::send(app, &peer, &body) {
+        let new = crate::messages::New { kind: crate::messages::Kind::Text, text: body, reply: None, media: None };
+        if let Err(e) = crate::messages::send(app, &peer, new) {
             log::warn!("reply: {e}");
         }
     });
